@@ -1,0 +1,228 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>YoYO Music</title>
+  <link rel="stylesheet" href="/app.css" />
+</head>
+<body>
+  <iframe id="imm-frame" title="Folia Immersive" allow="autoplay; clipboard-write"></iframe>
+  <audio id="main-audio" preload="auto"></audio>
+
+  <div id="win-titlebar" class="win-titlebar" data-tauri-drag-region>
+    <div class="win-controls">
+      <button id="btn-win-min" class="win-btn" type="button" title="最小化" aria-label="最小化">
+        <svg width="11" height="11" viewBox="0 0 12 12" aria-hidden="true"><path d="M1.5 6h9" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>
+      </button>
+      <button id="btn-win-max" class="win-btn" type="button" title="最大化 / 还原" aria-label="最大化或还原">
+        <svg width="10" height="10" viewBox="0 0 12 12" aria-hidden="true"><rect x="1.75" y="1.75" width="8.5" height="8.5" rx="1.2" fill="none" stroke="currentColor" stroke-width="1.25"/></svg>
+      </button>
+      <button id="btn-win-close" class="win-btn close" type="button" title="关闭" aria-label="关闭">
+        <svg width="11" height="11" viewBox="0 0 12 12" aria-hidden="true"><path d="M2.2 2.2l7.6 7.6M9.8 2.2l-7.6 7.6" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>
+      </button>
+    </div>
+  </div>
+
+  <button id="btn-open-drawer" class="open-drawer-btn" type="button" title="打开曲库">
+    <span class="open-drawer-dot"></span>
+    <span>曲库</span>
+  </button>
+
+  <div id="drawer-backdrop" class="drawer-backdrop" hidden></div>
+  <aside id="library-drawer" class="library-drawer" aria-hidden="true">
+    <header class="drawer-header">
+      <div class="brand">
+        <span class="brand-dot"></span>
+        <span>YoYO Music</span>
+      </div>
+      <button id="btn-close-drawer" class="icon-btn" type="button" title="返回沉浸界面">✕</button>
+    </header>
+
+    <div class="drawer-tabs" role="tablist">
+      <button class="tab-btn active" data-tab="all" type="button">全部</button>
+      <button class="tab-btn" data-tab="local" type="button">本地</button>
+      <button class="tab-btn" data-tab="online" type="button">在线音乐</button>
+      <button class="tab-btn" data-tab="navidrome" type="button">Navidrome</button>
+      <button class="tab-btn" data-tab="liked" type="button">收藏</button>
+    </div>
+
+    <section id="online-panel" class="online-panel" hidden>
+      <div class="provider-row">
+        <button class="pill-btn provider-btn active" data-provider="kugou" type="button">酷狗</button>
+        <button class="pill-btn provider-btn" data-provider="qq" type="button">QQ</button>
+        <button class="pill-btn provider-btn" data-provider="bodian" type="button">波点</button>
+        <button class="pill-btn provider-btn" data-provider="netease" type="button">网易云</button>
+        <button class="pill-btn provider-btn" data-provider="lxmusic" type="button">洛雪音源</button>
+      </div>
+      <div class="online-search-row">
+        <input id="online-search-input" class="field-input" type="search" placeholder="搜索在线歌曲、歌手…" />
+        <select id="lx-quality-select" class="field-input lx-select lx-quality-select" title="播放/下载音质" hidden>
+          <option value="128k">128k</option>
+          <option value="320k" selected>320k</option>
+          <option value="flac">FLAC</option>
+          <option value="flac24bit">FLAC 24bit</option>
+        </select>
+        <button id="btn-online-search" class="pill-btn primary" type="button">搜索</button>
+      </div>
+      <div id="online-account-row" class="online-account-row">
+        <span id="online-account-label" class="online-account-label">未登录</span>
+        <div class="action-row">
+          <button id="btn-online-login" class="pill-btn primary" type="button">扫码登录</button>
+          <button id="btn-online-playlists" class="pill-btn" type="button">我的歌单</button>
+          <button id="btn-online-logout" class="pill-btn danger" type="button" hidden>退出</button>
+        </div>
+      </div>
+      <div id="lx-panel" class="lx-panel" hidden>
+        <div class="lx-summary-bar">
+          <div class="lx-summary-text">
+            <span class="lx-status-dot"></span>
+            <span id="lx-summary-label">洛雪音源 · 未导入脚本</span>
+          </div>
+          <button id="btn-lx-config-toggle" class="lx-toggle-btn" type="button" aria-expanded="false">设置 ▾</button>
+        </div>
+        <div id="lx-config-drawer" class="lx-config-drawer" hidden>
+          <div class="lx-cfg-row">
+            <span class="lx-cfg-label">子源</span>
+            <div class="lx-plat-row" id="lx-platform-row">
+              <button class="pill-btn lx-plat-btn active" data-plat="wy" type="button">网易云</button>
+              <button class="pill-btn lx-plat-btn" data-plat="tx" type="button">QQ</button>
+              <button class="pill-btn lx-plat-btn" data-plat="kg" type="button">酷狗</button>
+              <button class="pill-btn lx-plat-btn" data-plat="kw" type="button">酷我</button>
+            </div>
+          </div>
+          <div class="lx-cfg-row">
+            <span class="lx-cfg-label">脚本</span>
+            <select id="lx-script-select" class="field-input lx-select">
+              <option value="">（尚未导入脚本）</option>
+            </select>
+            <button id="btn-lx-settings" class="lx-icon-action" type="button" title="导入或管理脚本">+</button>
+            <button id="btn-lx-remove" class="lx-icon-action danger" type="button" title="删除当前脚本" hidden>
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6"/></svg>
+            </button>
+          </div>
+          <div class="lx-cfg-row">
+            <span class="lx-cfg-label">目录</span>
+            <div class="lx-dir-pill">
+              <span id="lx-download-dir" class="lx-dir-text" title="默认下载目录">下载目录：默认</span>
+              <button id="btn-lx-dir" class="lx-mini-link" type="button">更改</button>
+              <button id="btn-lx-dir-reset" class="lx-mini-link muted" type="button" hidden>重置</button>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div id="online-playlists" class="folder-chips" style="padding: 0;"></div>
+    </section>
+
+    <div id="local-toolbar" class="drawer-toolbar">
+      <input id="search-input" class="search-input" type="search" placeholder="搜索歌曲、歌手或专辑…" />
+      <div class="action-row">
+        <button id="btn-add-folder" class="pill-btn primary" type="button">+ 文件夹</button>
+        <button id="btn-add-files" class="pill-btn" type="button">+ 文件</button>
+        <button id="btn-rescan" class="pill-btn" type="button">重新扫描</button>
+      </div>
+    </div>
+
+    <section id="nav-panel" class="nav-panel" hidden>
+      <div class="nav-title">Navidrome / Subsonic</div>
+      <input id="nav-url" class="field-input" type="url" placeholder="服务器地址，如 http://127.0.0.1:4533" />
+      <div class="field-grid">
+        <input id="nav-user" class="field-input" type="text" placeholder="用户名" />
+        <input id="nav-pass" class="field-input" type="password" placeholder="密码（留空保持不变）" />
+      </div>
+      <div class="action-row">
+        <button id="btn-nav-connect" class="pill-btn primary" type="button">连接并同步</button>
+        <button id="btn-nav-disconnect" class="pill-btn danger" type="button">断开</button>
+      </div>
+      <div class="nav-search-row">
+        <input id="nav-search-input" class="field-input" type="search" placeholder="搜索 Navidrome 曲库…" />
+        <button id="btn-nav-search" class="pill-btn" type="button">搜索</button>
+      </div>
+      <div id="nav-status" class="nav-status"></div>
+    </section>
+
+    <div id="folder-chips" class="folder-chips"></div>
+
+    <div id="track-list" class="track-list"></div>
+
+    <footer class="drawer-footer">
+      <span id="library-summary">0 首歌曲</span>
+      <span class="hint">支持直接拖入音乐文件夹或音频文件</span>
+    </footer>
+  </aside>
+
+  <div id="qr-modal" class="qr-modal" hidden>
+    <div class="qr-card">
+      <div class="qr-header">
+        <span id="qr-title">扫码登录</span>
+        <button id="btn-qr-close" class="icon-btn" type="button">✕</button>
+      </div>
+      <div id="qr-channels" class="action-row" style="justify-content:center;" hidden>
+        <button class="pill-btn qr-ch-btn active" data-ch="qq" type="button">QQ</button>
+        <button class="pill-btn qr-ch-btn" data-ch="wechat" type="button">微信</button>
+        <button class="pill-btn qr-ch-btn" data-ch="qqmusic" type="button">QQ音乐</button>
+      </div>
+      <div class="qr-img-wrap">
+        <div id="qr-placeholder" class="qr-placeholder" aria-hidden="true">
+          <svg viewBox="0 0 64 64" width="64" height="64" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="8" y="8" width="18" height="18" rx="3" />
+            <rect x="14" y="14" width="6" height="6" fill="currentColor" stroke="none" />
+            <rect x="38" y="8" width="18" height="18" rx="3" />
+            <rect x="44" y="14" width="6" height="6" fill="currentColor" stroke="none" />
+            <rect x="8" y="38" width="18" height="18" rx="3" />
+            <rect x="14" y="44" width="6" height="6" fill="currentColor" stroke="none" />
+            <path d="M38 38h6v6h-6zM50 38h6v6h-6zM38 50h6v6h-6zM50 50h6v6h-6zM44 44h6v6h-6z" fill="currentColor" stroke="none" />
+          </svg>
+        </div>
+        <img id="qr-img" alt="登录二维码" hidden />
+      </div>
+      <div id="qr-status" class="qr-status">正在生成二维码…</div>
+      <button id="btn-qr-refresh" class="pill-btn" type="button">刷新二维码</button>
+    </div>
+  </div>
+
+  <div id="lx-settings-modal" class="qr-modal" hidden>
+    <div class="qr-card lx-modal-card">
+      <div class="qr-header">
+        <span>洛雪音源设置</span>
+        <button id="btn-lx-settings-close" class="icon-btn" type="button">✕</button>
+      </div>
+
+      <div class="lx-modal-section">
+        <div class="lx-modal-label">1. 手动上传脚本</div>
+        <div class="lx-script-row">
+          <button id="btn-lx-upload" class="pill-btn primary" type="button">选择本地 .js 文件</button>
+          <span class="lx-modal-hint">支持洛雪标准自定义源脚本（≤ 2 MB）</span>
+        </div>
+      </div>
+
+      <div class="lx-modal-section">
+        <div class="lx-modal-label">2. 通过链接导入</div>
+        <div class="lx-script-row">
+          <input id="lx-url-input" class="field-input" type="url" placeholder="https://lx-ms.pages.dev/src/allinone/latest.js" />
+          <button id="btn-lx-url-check" class="pill-btn" type="button">检测</button>
+          <button id="btn-lx-url-import" class="pill-btn primary" type="button">导入</button>
+        </div>
+        <div id="lx-url-status" class="lx-url-status"></div>
+      </div>
+
+      <div class="lx-modal-section lx-modal-discover">
+        <div class="lx-modal-label">3. 批量获取与检测（lx-ms.pages.dev / pdone）</div>
+        <div class="lx-script-row">
+          <button id="btn-lx-discover" class="pill-btn primary" type="button">批量获取链接</button>
+          <button id="btn-lx-check-all" class="pill-btn" type="button" disabled>批量检测</button>
+          <button id="btn-lx-import-ok" class="pill-btn" type="button" disabled>导入可用项</button>
+          <span id="lx-discover-summary" class="lx-modal-hint"></span>
+        </div>
+        <div id="lx-discover-list" class="lx-discover-list">
+          <div class="lx-discover-empty">点击「批量获取链接」从来源仓库拉取音源列表</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast" hidden></div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

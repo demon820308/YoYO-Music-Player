@@ -1,0 +1,594 @@
+use lofty::file::{AudioFile, TaggedFileExt};
+use lofty::probe::Probe;
+use lofty::tag::{Accessor, ItemKey};
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use walkdir::WalkDir;
+
+use crate::navidrome::NavidromeConfig;
+
+pub const AUDIO_EXTS: &[&str] = &["mp3", "flac", "wav", "m4a", "ogg", "opus", "aac", "wma"];
+const LYRIC_EXTS: &[&str] = &["fia", "lrc", "ttml", "qrc", "yrc"];
+const COVER_EXTS: &[&str] = &["jpg", "jpeg", "png", "webp"];
+const FOLDER_COVER_STEMS: &[&str] = &["cover", "folder", "front", "album"];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrackRecord {
+    pub id: String,
+    pub source: String, // "local" | "navidrome"
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub duration: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub folder_root: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover_art_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<serde_json::Value>,
+    pub has_lyrics: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LibraryStore {
+    #[serde(default)]
+    pub folders: Vec<String>,
+    #[serde(default)]
+    pub standalone_files: Vec<String>,
+    #[serde(default)]
+    pub tracks: Vec<TrackRecord>,
+    #[serde(default)]
+    pub liked_ids: HashSet<String>,
+    #[serde(default)]
+    pub navidrome: Option<NavidromeConfig>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct TrackView {
+    #[serde(flatten)]
+    pub track: TrackRecord,
+    pub liked: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct NavidromePublicConfig {
+    pub enabled: bool,
+    pub url: String,
+    pub username: String,
+    pub has_password: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct LibraryStateView {
+    pub folders: Vec<String>,
+    pub tracks: Vec<TrackView>,
+    pub navidrome: Option<NavidromePublicConfig>,
+}
+
+pub fn app_data_dir() -> PathBuf {
+    let base = dirs::config_dir()
+        .map(|d| d.join("YoYoMusic"))
+        .unwrap_or_else(|| PathBuf::from("./data"));
+    let _ = fs::create_dir_all(&base);
+    base
+}
+
+pub fn store_path() -> PathBuf {
+    app_data_dir().join("library.json")
+}
+
+pub fn remote_lyrics_dir() -> PathBuf {
+    let dir = app_data_dir().join("lyrics");
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
+pub fn remote_covers_dir() -> PathBuf {
+    let dir = app_data_dir().join("covers");
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
+pub fn load_store() -> LibraryStore {
+    let path = store_path();
+    if let Ok(raw) = fs::read_to_string(&path) {
+        if let Ok(store) = serde_json::from_str::<LibraryStore>(&raw) {
+            return store;
+        }
+    }
+    LibraryStore::default()
+}
+
+pub fn save_store(store: &LibraryStore) -> Result<(), String> {
+    let path = store_path();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("无法创建数据目录: {e}"))?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    let body = serde_json::to_string_pretty(store).map_err(|e| e.to_string())?;
+    fs::write(&tmp, body).map_err(|e| format!("写入曲库失败: {e}"))?;
+    fs::rename(&tmp, &path).map_err(|e| format!("保存曲库失败: {e}"))?;
+    Ok(())
+}
+
+pub fn is_audio_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| AUDIO_EXTS.contains(&e.to_ascii_lowercase().as_str()))
+        .unwrap_or(false)
+}
+
+pub fn make_track_id(source: &str, key: &str) -> String {
+    let digest = md5::compute(format!("{source}:{key}").as_bytes());
+    format!("{source}_{digest:x}")
+}
+
+pub fn parse_filename_fallback(path: &Path) -> (String, String) {
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Unknown Title")
+        .trim();
+    if let Some((a, t)) = stem.split_once(" - ") {
+        let artist = a.trim();
+        let title = t.trim();
+        if !artist.is_empty() && !title.is_empty() {
+            return (title.to_string(), artist.to_string());
+        }
+    }
+    (stem.to_string(), String::new())
+}
+
+fn find_sidecar_lyric(audio_path: &Path, ext: &str) -> Option<PathBuf> {
+    let candidate = audio_path.with_extension(ext);
+    if candidate.is_file() {
+        return Some(candidate);
+    }
+    None
+}
+
+pub fn has_sidecar_lyrics(audio_path: &Path) -> bool {
+    LYRIC_EXTS
+        .iter()
+        .any(|ext| find_sidecar_lyric(audio_path, ext).is_some())
+}
+
+pub fn scan_single_file(path: &Path, folder_root: Option<&str>) -> Option<TrackRecord> {
+    if !path.is_file() || !is_audio_file(path) {
+        return None;
+    }
+    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let path_str = canonical.to_string_lossy().to_string();
+    // Strip Windows extended-length prefix \\?\ for cleaner display/comparison
+    let clean_path = path_str
+        .strip_prefix(r"\\?\")
+        .unwrap_or(&path_str)
+        .to_string();
+
+    let (fallback_title, fallback_artist) = parse_filename_fallback(&canonical);
+    let mut title = fallback_title;
+    let mut artist = fallback_artist;
+    let mut album = String::new();
+    let mut duration = 0.0;
+    let mut has_embedded_lyrics = false;
+
+    if let Ok(tagged) = Probe::open(&canonical).and_then(|p| p.read()) {
+        duration = tagged.properties().duration().as_secs_f64();
+        if let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) {
+            if let Some(t) = tag.title() {
+                let s = t.trim();
+                if !s.is_empty() {
+                    title = s.to_string();
+                }
+            }
+            if let Some(a) = tag.artist() {
+                let s = a.trim();
+                if !s.is_empty() {
+                    artist = s.to_string();
+                }
+            }
+            if let Some(al) = tag.album() {
+                album = al.trim().to_string();
+            }
+            if tag.get_string(&ItemKey::Lyrics).is_some() {
+                has_embedded_lyrics = true;
+            }
+        }
+    }
+
+    let has_lyrics = has_sidecar_lyrics(&canonical) || has_embedded_lyrics;
+    Some(TrackRecord {
+        id: make_track_id("local", &clean_path.to_lowercase()),
+        source: "local".to_string(),
+        title,
+        artist,
+        album,
+        duration,
+        file_path: Some(clean_path),
+        folder_root: folder_root.map(|s| s.to_string()),
+        remote_id: None,
+        cover_art_id: None,
+        cover_url: None,
+        meta: None,
+        has_lyrics,
+    })
+}
+
+pub fn scan_folder(folder: &Path) -> Vec<TrackRecord> {
+    if !folder.is_dir() {
+        return Vec::new();
+    }
+    let root_str = folder.to_string_lossy().to_string();
+    let mut out = Vec::new();
+    for entry in WalkDir::new(folder)
+        .follow_links(true)
+        .into_iter()
+        .filter_entry(|e| {
+            let name = e.file_name().to_string_lossy();
+            e.depth() == 0 || !name.starts_with('.')
+        })
+        .filter_map(|e| e.ok())
+    {
+        if entry.file_type().is_file() && is_audio_file(entry.path()) {
+            if let Some(track) = scan_single_file(entry.path(), Some(&root_str)) {
+                out.push(track);
+            }
+        }
+    }
+    out.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
+    out
+}
+
+pub fn read_local_cover(audio_path: &Path) -> Option<(Vec<u8>, String)> {
+    // 1. Embedded cover via lofty
+    if let Ok(tagged) = Probe::open(audio_path).and_then(|p| p.read()) {
+        let tag = tagged.primary_tag().or_else(|| tagged.first_tag());
+        if let Some(pic) = tag.and_then(|t| t.pictures().first()) {
+            let mime = pic
+                .mime_type()
+                .map(|m| m.as_str().to_string())
+                .unwrap_or_else(|| "image/jpeg".to_string());
+            return Some((pic.data().to_vec(), mime));
+        }
+    }
+
+    // 2. Sidecar image with same stem
+    for ext in COVER_EXTS {
+        let cand = audio_path.with_extension(ext);
+        if cand.is_file() {
+            if let Ok(bytes) = fs::read(&cand) {
+                let mime = mime_for_cover_ext(ext);
+                return Some((bytes, mime.to_string()));
+            }
+        }
+    }
+
+    // 3. Common folder cover images
+    if let Some(parent) = audio_path.parent() {
+        for stem in FOLDER_COVER_STEMS {
+            for ext in COVER_EXTS {
+                let cand = parent.join(format!("{stem}.{ext}"));
+                if cand.is_file() {
+                    if let Ok(bytes) = fs::read(&cand) {
+                        return Some((bytes, mime_for_cover_ext(ext).to_string()));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn mime_for_cover_ext(ext: &str) -> &'static str {
+    match ext {
+        "png" => "image/png",
+        "webp" => "image/webp",
+        _ => "image/jpeg",
+    }
+}
+
+pub fn read_local_lyrics(audio_path: &Path) -> (String, String) {
+    let fia = find_sidecar_lyric(audio_path, "fia")
+        .and_then(|p| fs::read(&p).ok())
+        .map(|b| String::from_utf8_lossy(&b).to_string())
+        .unwrap_or_default();
+
+    let mut lyrics = String::new();
+    for ext in &["lrc", "ttml", "qrc", "yrc"] {
+        if let Some(p) = find_sidecar_lyric(audio_path, ext) {
+            if let Ok(bytes) = fs::read(&p) {
+                lyrics = String::from_utf8_lossy(&bytes).to_string();
+                break;
+            }
+        }
+    }
+
+    if lyrics.is_empty() {
+        if let Ok(tagged) = Probe::open(audio_path).and_then(|p| p.read()) {
+            if let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) {
+                if let Some(s) = tag.get_string(&ItemKey::Lyrics) {
+                    lyrics = s.to_string();
+                }
+            }
+        }
+    }
+
+    (lyrics, fia)
+}
+
+pub fn save_local_lyrics(audio_path: &Path, lyrics: &str, fia: &str) -> Result<(), String> {
+    let lrc_path = audio_path.with_extension("lrc");
+    if lyrics.trim().is_empty() {
+        if lrc_path.is_file() {
+            let _ = fs::remove_file(&lrc_path);
+        }
+    } else {
+        fs::write(&lrc_path, lyrics).map_err(|e| format!("保存 LRC 失败: {e}"))?;
+    }
+
+    let fia_path = audio_path.with_extension("fia");
+    if fia.trim().is_empty() {
+        if fia_path.is_file() {
+            let _ = fs::remove_file(&fia_path);
+        }
+    } else {
+        fs::write(&fia_path, fia).map_err(|e| format!("保存 FIA 失败: {e}"))?;
+    }
+    Ok(())
+}
+
+pub fn read_remote_lyrics(track_id: &str) -> (String, String) {
+    let dir = remote_lyrics_dir();
+    let lrc = fs::read_to_string(dir.join(format!("{track_id}.lrc"))).unwrap_or_default();
+    let fia = fs::read_to_string(dir.join(format!("{track_id}.fia"))).unwrap_or_default();
+    (lrc, fia)
+}
+
+pub fn save_remote_lyrics(track_id: &str, lyrics: &str, fia: &str) -> Result<(), String> {
+    let dir = remote_lyrics_dir();
+    let lrc_path = dir.join(format!("{track_id}.lrc"));
+    if lyrics.trim().is_empty() {
+        let _ = fs::remove_file(&lrc_path);
+    } else {
+        fs::write(&lrc_path, lyrics).map_err(|e| format!("保存 LRC 失败: {e}"))?;
+    }
+    let fia_path = dir.join(format!("{track_id}.fia"));
+    if fia.trim().is_empty() {
+        let _ = fs::remove_file(&fia_path);
+    } else {
+        fs::write(&fia_path, fia).map_err(|e| format!("保存 FIA 失败: {e}"))?;
+    }
+    Ok(())
+}
+
+pub fn read_remote_cover(track_id: &str) -> Option<(Vec<u8>, String)> {
+    let dir = remote_covers_dir();
+    for ext in COVER_EXTS {
+        let path = dir.join(format!("{track_id}.{ext}"));
+        if path.is_file() {
+            if let Ok(bytes) = fs::read(&path) {
+                if !bytes.is_empty() {
+                    return Some((bytes, mime_for_cover_ext(ext).to_string()));
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn save_remote_cover(track_id: &str, bytes: &[u8], mime: &str) -> Result<(), String> {
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    let ext = if mime.contains("png") {
+        "png"
+    } else if mime.contains("webp") {
+        "webp"
+    } else {
+        "jpg"
+    };
+    let dir = remote_covers_dir();
+    let path = dir.join(format!("{track_id}.{ext}"));
+    fs::write(&path, bytes).map_err(|e| format!("保存封面缓存失败: {e}"))
+}
+
+impl LibraryStore {
+    pub fn to_view(&self) -> LibraryStateView {
+        let tracks = self
+            .tracks
+            .iter()
+            .cloned()
+            .map(|t| {
+                let liked = self.liked_ids.contains(&t.id);
+                TrackView { track: t, liked }
+            })
+            .collect();
+        let navidrome = self.navidrome.as_ref().map(|n| NavidromePublicConfig {
+            enabled: n.enabled,
+            url: n.url.clone(),
+            username: n.username.clone(),
+            has_password: !n.password.is_empty(),
+        });
+        LibraryStateView {
+            folders: self.folders.clone(),
+            tracks,
+            navidrome,
+        }
+    }
+
+    pub fn upsert_tracks(&mut self, incoming: Vec<TrackRecord>) {
+        let mut seen: HashSet<String> = self.tracks.iter().map(|t| t.id.clone()).collect();
+        for t in incoming {
+            if seen.contains(&t.id) {
+                if let Some(existing) = self.tracks.iter_mut().find(|x| x.id == t.id) {
+                    *existing = t;
+                }
+            } else {
+                seen.insert(t.id.clone());
+                self.tracks.push(t);
+            }
+        }
+    }
+
+    pub fn rescan_local(&mut self) {
+        let mut new_local = Vec::new();
+        for folder in &self.folders {
+            new_local.extend(scan_folder(Path::new(folder)));
+        }
+        for file in &self.standalone_files {
+            if let Some(t) = scan_single_file(Path::new(file), None) {
+                new_local.push(t);
+            }
+        }
+        // Keep navidrome tracks and liked online tracks intact
+        let remote: Vec<TrackRecord> = self
+            .tracks
+            .iter()
+            .filter(|t| t.source == "navidrome" || (t.source != "local" && self.liked_ids.contains(&t.id)))
+            .cloned()
+            .collect();
+        self.tracks = Vec::new();
+        self.upsert_tracks(new_local);
+        self.upsert_tracks(remote);
+    }
+
+    pub fn replace_navidrome_tracks(&mut self, incoming: Vec<TrackRecord>) {
+        self.tracks.retain(|t| t.source != "navidrome");
+        self.upsert_tracks(incoming);
+    }
+
+    pub fn replace_snapshot_source(
+        &mut self,
+        source: &str,
+        snapshot_ids: &HashSet<String>,
+        fresh: Vec<TrackRecord>,
+    ) {
+        self.tracks
+            .retain(|t| !(t.source == source && snapshot_ids.contains(&t.id)));
+        self.upsert_tracks(fresh);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("yoyo_music_test_{name}_{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn filename_fallback_splits_artist_and_title() {
+        let (title, artist) = parse_filename_fallback(Path::new("C:/music/周杰伦 - 晴天.mp3"));
+        assert_eq!(artist, "周杰伦");
+        assert_eq!(title, "晴天");
+
+        let (title2, artist2) = parse_filename_fallback(Path::new("C:/music/Unlabeled.flac"));
+        assert_eq!(title2, "Unlabeled");
+        assert_eq!(artist2, "");
+    }
+
+    #[test]
+    fn sidecar_lyrics_roundtrip_and_priority() {
+        let dir = temp_dir("lyrics");
+        let audio = dir.join("demo.mp3");
+        fs::write(&audio, b"fake").unwrap();
+        assert!(!has_sidecar_lyrics(&audio));
+
+        save_local_lyrics(&audio, "[00:01.00]你好", "{\"lines\":[]}").unwrap();
+        assert!(has_sidecar_lyrics(&audio));
+
+        let (lrc, fia) = read_local_lyrics(&audio);
+        assert_eq!(lrc, "[00:01.00]你好");
+        assert_eq!(fia, "{\"lines\":[]}");
+
+        save_local_lyrics(&audio, "", "").unwrap();
+        assert!(!has_sidecar_lyrics(&audio));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn track_record_deserializes_without_online_fields() {
+        let legacy = r#"{
+            "id": "local_abc",
+            "source": "local",
+            "title": "Demo",
+            "artist": "Artist",
+            "album": "Album",
+            "duration": 120.5,
+            "file_path": "C:/music/demo.mp3",
+            "has_lyrics": false
+        }"#;
+        let parsed: TrackRecord = serde_json::from_str(legacy).unwrap();
+        assert_eq!(parsed.id, "local_abc");
+        assert!(parsed.cover_url.is_none());
+        assert!(parsed.meta.is_none());
+    }
+
+    #[test]
+    fn rescan_local_preserves_liked_online_tracks() {
+        let mut store = LibraryStore::default();
+        store.tracks.push(TrackRecord {
+            id: "qq_1".to_string(),
+            source: "qq".to_string(),
+            title: "Liked".to_string(),
+            artist: "A".to_string(),
+            album: "".to_string(),
+            duration: 180.0,
+            file_path: None,
+            folder_root: None,
+            remote_id: None,
+            cover_art_id: None,
+            cover_url: None,
+            meta: None,
+            has_lyrics: false,
+        });
+        store.liked_ids.insert("qq_1".to_string());
+        store.rescan_local();
+        assert!(store.tracks.iter().any(|t| t.id == "qq_1"));
+    }
+
+    #[test]
+    fn replace_snapshot_preserves_concurrently_added_tracks() {
+        let mut store = LibraryStore::default();
+        let make = |id: &str| TrackRecord {
+            id: id.to_string(),
+            source: "local".to_string(),
+            title: id.to_string(),
+            artist: String::new(),
+            album: String::new(),
+            duration: 1.0,
+            file_path: None,
+            folder_root: None,
+            remote_id: None,
+            cover_art_id: None,
+            cover_url: None,
+            meta: None,
+            has_lyrics: false,
+        };
+        store.tracks.push(make("old"));
+        let snapshot: HashSet<String> = ["old".to_string()].into_iter().collect();
+        // Simulate concurrent add during blocking scan
+        store.tracks.push(make("added_mid_scan"));
+        store.replace_snapshot_source("local", &snapshot, vec![make("rescanned")]);
+        let ids: HashSet<&str> = store.tracks.iter().map(|t| t.id.as_str()).collect();
+        assert!(!ids.contains("old"));
+        assert!(ids.contains("added_mid_scan"));
+        assert!(ids.contains("rescanned"));
+    }
+}

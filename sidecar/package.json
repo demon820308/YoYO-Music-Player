@@ -1,0 +1,8 @@
+{
+  "dependencies": {
+    "@yakult-green-tea/qq-music-api": "^3.3.9",
+    "bodian-music-api": "^0.1.2",
+    "kugoumusicapi": "https://github.com/MakcRe/KuGouMusicApi/archive/refs/tags/v1.6.0.tar.gz",
+    "NeteaseCloudMusicApi": "^4.34.1"
+  }
+}

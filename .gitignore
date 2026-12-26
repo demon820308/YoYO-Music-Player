@@ -1,0 +1,8 @@
+/src-tauri/target/
+/src-tauri/gen/
+/sidecar/node_modules/
+/data/
+.agents/
+.yoyo/
+*.log
+.DS_Store

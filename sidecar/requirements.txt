@@ -1,0 +1,7 @@
+# Dependencies for sidecar/align-lyrics.py (MMS_FA forced lyrics alignment)
+# Optional system dependency: ffmpeg on PATH for m4a/aac/wma fallback decoding
+numpy
+soundfile
+torch
+torchaudio
+pypinyin
