@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
 use crate::navidrome::NavidromeConfig;
+use crate::sidecar::strip_verbatim_prefix;
 
 pub const AUDIO_EXTS: &[&str] = &["mp3", "flac", "wav", "m4a", "ogg", "opus", "aac", "wma"];
 const LYRIC_EXTS: &[&str] = &["fia", "lrc", "ttml", "qrc", "yrc"];
@@ -166,11 +167,8 @@ pub fn scan_single_file(path: &Path, folder_root: Option<&str>) -> Option<TrackR
         return None;
     }
     let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let path_str = canonical.to_string_lossy().to_string();
-    // Strip Windows extended-length prefix \\?\ for cleaner display/comparison
-    let clean_path = path_str
-        .strip_prefix(r"\\?\")
-        .unwrap_or(&path_str)
+    let clean_path = strip_verbatim_prefix(canonical.clone())
+        .to_string_lossy()
         .to_string();
 
     let (fallback_title, fallback_artist) = parse_filename_fallback(&canonical);

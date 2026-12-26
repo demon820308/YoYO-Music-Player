@@ -17,7 +17,7 @@ use crate::align::AlignManager;
 use crate::library::{
     app_data_dir, is_audio_file, save_store, scan_folder, scan_single_file, LibraryStore,
 };
-use crate::sidecar::SidecarHandle;
+use crate::sidecar::{path_eq, strip_verbatim_prefix, SidecarHandle};
 
 struct SharedStore(Arc<Mutex<LibraryStore>>);
 struct SharedSidecar(Mutex<Option<SidecarHandle>>);
@@ -155,11 +155,9 @@ fn import_dropped_paths(store_arc: Arc<Mutex<LibraryStore>>, paths: Vec<PathBuf>
 
     for path in paths {
         if path.is_dir() {
-            let clean = std::fs::canonicalize(&path)
-                .unwrap_or(path.clone())
+            let clean = strip_verbatim_prefix(std::fs::canonicalize(&path).unwrap_or(path.clone()))
                 .to_string_lossy()
                 .to_string();
-            let clean = clean.strip_prefix(r"\\?\").unwrap_or(&clean).to_string();
             let tracks = scan_folder(std::path::Path::new(&clean));
             if first_track_id.is_none() {
                 first_track_id = tracks.first().map(|t| t.id.clone());
@@ -184,16 +182,12 @@ fn import_dropped_paths(store_arc: Arc<Mutex<LibraryStore>>, paths: Vec<PathBuf>
     }
     let mut store = store_arc.lock().unwrap();
     for f in new_folders {
-        if !store.folders.iter().any(|x| x.eq_ignore_ascii_case(&f)) {
+        if !store.folders.iter().any(|x| path_eq(x, &f)) {
             store.folders.push(f);
         }
     }
     for f in new_files {
-        if !store
-            .standalone_files
-            .iter()
-            .any(|x| x.eq_ignore_ascii_case(&f))
-        {
+        if !store.standalone_files.iter().any(|x| path_eq(x, &f)) {
             store.standalone_files.push(f);
         }
     }
@@ -213,7 +207,9 @@ pub fn run() {
         .manage(align_manager.clone())
         .invoke_handler(tauri::generate_handler![pick_folder, pick_audio_files, pick_lx_script])
         .setup(move |app| {
-            let _ = setup_tray(app.handle());
+            if let Err(err) = setup_tray(app.handle()) {
+                eprintln!("tray setup skipped/failed: {err}");
+            }
             let (fe_dir, imm_dir, sidecar_script) = resolve_resource_dirs(app.handle());
             let sidecar_dir = sidecar_script
                 .parent()

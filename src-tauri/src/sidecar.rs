@@ -54,6 +54,35 @@ pub(crate) fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
     path
 }
 
+pub(crate) fn path_eq(a: &str, b: &str) -> bool {
+    #[cfg(windows)]
+    {
+        a.eq_ignore_ascii_case(b)
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
+fn resolve_node_binary() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        // GUI apps launched from Finder often miss Homebrew/MacPorts in PATH.
+        for candidate in [
+            "/opt/homebrew/bin/node",
+            "/usr/local/bin/node",
+            "/opt/local/bin/node",
+        ] {
+            let p = PathBuf::from(candidate);
+            if p.is_file() {
+                return p;
+            }
+        }
+    }
+    PathBuf::from("node")
+}
+
 pub fn start_sidecar(script_path: PathBuf, data_dir: PathBuf) -> Option<SidecarHandle> {
     let script_path = strip_verbatim_prefix(script_path);
     let data_dir = strip_verbatim_prefix(data_dir);
@@ -70,7 +99,8 @@ pub fn start_sidecar(script_path: PathBuf, data_dir: PathBuf) -> Option<SidecarH
         .open(data_dir.join("sidecar.log"))
         .map(Stdio::from)
         .unwrap_or_else(|_| Stdio::null());
-    let mut cmd = Command::new("node");
+    let node_bin = resolve_node_binary();
+    let mut cmd = Command::new(&node_bin);
     cmd.arg(&script_path)
         .arg("--port")
         .arg(port.to_string())
@@ -88,7 +118,10 @@ pub fn start_sidecar(script_path: PathBuf, data_dir: PathBuf) -> Option<SidecarH
             port,
             child: Arc::new(Mutex::new(Some(child))),
         }),
-        Err(_) => None,
+        Err(err) => {
+            eprintln!("failed to start sidecar with {}: {err}", node_bin.display());
+            None
+        }
     }
 }
 
@@ -111,5 +144,14 @@ mod tests {
             strip_verbatim_prefix(PathBuf::from(r"F:\MusicPlayre\sidecar\music-bridge.cjs")),
             PathBuf::from(r"F:\MusicPlayre\sidecar\music-bridge.cjs")
         );
+    }
+
+    #[test]
+    fn path_eq_respects_platform_case_sensitivity() {
+        assert!(path_eq("/Music/Pop", "/Music/Pop"));
+        #[cfg(windows)]
+        assert!(path_eq("/Music/Pop", "/music/pop"));
+        #[cfg(not(windows))]
+        assert!(!path_eq("/Music/Pop", "/music/pop"));
     }
 }

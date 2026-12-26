@@ -43,6 +43,7 @@ use crate::library::{
 };
 use crate::align::AlignManager;
 use crate::navidrome::{self, NavidromeConfig};
+use crate::sidecar::{path_eq, strip_verbatim_prefix};
 use crate::{ai_theme, lyric_proxy};
 
 #[derive(Clone)]
@@ -337,11 +338,9 @@ async fn add_folder(State(state): State<ServerState>, Json(req): Json<PathReq>) 
         )
             .into_response();
     }
-    let clean = fs::canonicalize(&dir)
-        .unwrap_or(dir.clone())
+    let clean = strip_verbatim_prefix(fs::canonicalize(&dir).unwrap_or(dir.clone()))
         .to_string_lossy()
         .to_string();
-    let clean = clean.strip_prefix(r"\\?\").unwrap_or(&clean).to_string();
     let scanned = tokio::task::spawn_blocking({
         let p = PathBuf::from(&clean);
         move || scan_folder(&p)
@@ -351,11 +350,7 @@ async fn add_folder(State(state): State<ServerState>, Json(req): Json<PathReq>) 
 
     let view = {
         let mut store = state.store.lock().unwrap();
-        if !store
-            .folders
-            .iter()
-            .any(|f| f.eq_ignore_ascii_case(&clean))
-        {
+        if !store.folders.iter().any(|f| path_eq(f, &clean)) {
             store.folders.push(clean);
         }
         store.upsert_tracks(scanned);
@@ -369,7 +364,7 @@ async fn remove_folder(State(state): State<ServerState>, Json(req): Json<PathReq
     let target = req.path.trim().to_string();
     let (snapshot, prev_local_ids) = {
         let mut store = state.store.lock().unwrap();
-        store.folders.retain(|f| !f.eq_ignore_ascii_case(&target));
+        store.folders.retain(|f| !path_eq(f, &target));
         let ids: std::collections::HashSet<String> = store
             .tracks
             .iter()
@@ -428,11 +423,7 @@ async fn add_files(State(state): State<ServerState>, Json(req): Json<PathsReq>) 
     let view = {
         let mut store = state.store.lock().unwrap();
         for f in scanned.1 {
-            if !store
-                .standalone_files
-                .iter()
-                .any(|x| x.eq_ignore_ascii_case(&f))
-            {
+            if !store.standalone_files.iter().any(|x| path_eq(x, &f)) {
                 store.standalone_files.push(f);
             }
         }
@@ -1093,7 +1084,7 @@ async fn download_track_audio(
         if !store
             .standalone_files
             .iter()
-            .any(|x| x.eq_ignore_ascii_case(&dest_str))
+            .any(|x| path_eq(x, &dest_str))
         {
             store.standalone_files.push(dest_str.clone());
         }
