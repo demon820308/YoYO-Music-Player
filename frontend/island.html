@@ -412,7 +412,7 @@
 
     function computeSize() {
       const expanded = ui.hovered || ui.showVol;
-      const width = expanded ? 468 : (ui.showLyrics ? 410 : 268);
+      const width = expanded ? 468 : (ui.showLyrics ? 320 : 268);
       let height = (expanded || ui.showLyrics) ? 50 : 42;
       if (ui.showVol) height += 34;
       return { width, height, expanded };
