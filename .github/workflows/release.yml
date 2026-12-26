@@ -74,3 +74,30 @@ jobs:
           releaseBody: See the assets below to download YoYO Music.
           releaseDraft: false
           prerelease: false
+
+      - name: Package Windows portable zip
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          $version = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          $zipName = "YoYO-Music_${version}_x64-portable.zip"
+          $outDir = "portable/YoYO-Music"
+          New-Item -ItemType Directory -Force -Path "$outDir/assets", "$outDir/sidecar" | Out-Null
+          Copy-Item "src-tauri/target/release/yoyo-music.exe" "$outDir/"
+          Copy-Item "src-tauri/target/release/*.dll" "$outDir/" -ErrorAction SilentlyContinue
+          Copy-Item "assets/immersive" "$outDir/assets/immersive" -Recurse
+          Copy-Item "frontend" "$outDir/frontend" -Recurse
+          Copy-Item "sidecar/music-bridge.cjs", "sidecar/lxmusic.cjs", "sidecar/align-lyrics.py" "$outDir/sidecar/"
+          Copy-Item "sidecar/node_modules" "$outDir/sidecar/node_modules" -Recurse
+          Compress-Archive -Path "$outDir/*" -DestinationPath $zipName -Force
+          "PORTABLE_ZIP=$zipName" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "RELEASE_TAG=v$version" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Upload Windows portable zip to Release
+        if: matrix.os == 'windows-latest'
+        uses: softprops/action-gh-release@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          files: ${{ env.PORTABLE_ZIP }}
