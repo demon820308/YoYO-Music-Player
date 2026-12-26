@@ -315,8 +315,51 @@ function buildSnapshot() {
   };
 }
 
+let lastIslandKey = "";
+
+function getCurrentLyricText() {
+  const lines = state.parsedLyrics;
+  if (!Array.isArray(lines) || !lines.length) return "";
+  const now = Number(audio.currentTime || 0) + 0.08;
+  let idx = -1;
+  for (let i = 0; i < lines.length; i += 1) {
+    if (lines[i].t <= now) idx = i;
+    else break;
+  }
+  return idx >= 0 ? String(lines[idx].text || "").trim() : "";
+}
+
+function emitIslandState(force = false) {
+  const emit = window.__TAURI__?.event?.emit;
+  if (!emit) return;
+  const t = currentTrack();
+  const curSec = Number.isFinite(audio.currentTime) ? Math.max(0, Math.floor(audio.currentTime)) : 0;
+  const durSec = Number.isFinite(audio.duration) && audio.duration > 0
+    ? Math.floor(audio.duration)
+    : Math.max(0, Math.floor(Number(t?.duration || 0)));
+  const payload = {
+    trackId: t ? t.id : "",
+    title: t ? t.title : "YoYO Music",
+    artist: t ? (t.artist || (t.source === "navidrome" ? "Navidrome" : "本地音乐")) : "",
+    album: t ? (t.album || "") : "",
+    currentTime: curSec,
+    duration: durSec,
+    coverUrl: t ? new URL(coverUrlFor(t), window.location.origin).href : FALLBACK_COVER,
+    paused: audio.paused || audio.ended,
+    volume: Number.isFinite(audio.volume) ? audio.volume : 0.9,
+    muted: Boolean(audio.muted || audio.volume <= 0),
+    hasLyrics: Array.isArray(state.parsedLyrics) && state.parsedLyrics.length > 0,
+    lyric: getCurrentLyricText(),
+  };
+  const key = `${payload.trackId}|${payload.paused}|${payload.currentTime}|${payload.duration}|${Math.round(payload.volume * 100)}|${payload.muted}|${payload.hasLyrics}|${payload.lyric}`;
+  if (!force && key === lastIslandKey) return;
+  lastIslandKey = key;
+  void emit("island-state", payload).catch(() => {});
+}
+
 function notifySubscribers() {
   syncMediaSession();
+  emitIslandState(false);
   if (!subscribers.size) return;
   const snap = buildSnapshot();
   subscribers.forEach((cb) => {
@@ -1691,6 +1734,10 @@ function bindUI() {
     });
   });
 
+  audio.addEventListener("timeupdate", () => {
+    emitIslandState(false);
+  });
+
   const resumeAudioCtx = () => {
     if (audioCtx?.state === "suspended") audioCtx.resume().catch(() => {});
   };
@@ -1754,6 +1801,62 @@ function bindUI() {
 
 function bindWindowControls() {
   const getWin = () => window.__TAURI__?.window?.getCurrentWindow?.();
+  const invoke = window.__TAURI__?.core?.invoke;
+  const listen = window.__TAURI__?.event?.listen;
+  const islandBtn = document.getElementById("btn-win-island");
+
+  if (islandBtn && invoke) {
+    void invoke("is_island_supported")
+      .then((ok) => {
+        if (!ok) islandBtn.hidden = true;
+      })
+      .catch(() => {});
+    islandBtn.addEventListener("click", () => {
+      emitIslandState(true);
+      let pin = true;
+      try {
+        pin = localStorage.getItem("yoyo.island.pin") !== "0";
+      } catch {}
+      void invoke("open_island", { alwaysOnTop: pin }).catch((err) => {
+        showToast(`灵动岛启动失败：${err}`);
+      });
+    });
+  }
+
+  if (listen) {
+    void listen("island-cmd", (event) => {
+      const cmd = event?.payload || {};
+      switch (cmd.type) {
+        case "toggle-play":
+          togglePlay();
+          emitIslandState(true);
+          break;
+        case "prev":
+          stepTrack(-1);
+          break;
+        case "next":
+          stepTrack(1);
+          break;
+        case "set-volume":
+          setVolume(cmd.value);
+          emitIslandState(true);
+          break;
+        case "toggle-mute":
+          toggleMute();
+          emitIslandState(true);
+          break;
+        case "restore":
+          void invoke?.("close_island").catch(() => {});
+          break;
+        case "request-state":
+          emitIslandState(true);
+          break;
+        default:
+          break;
+      }
+    }).catch(() => {});
+  }
+
   document.getElementById("btn-win-min")?.addEventListener("click", () => {
     void getWin()?.minimize?.();
   });

@@ -6,6 +6,12 @@ fn main() {
                 "pick_folder",
                 "pick_audio_files",
                 "pick_lx_script",
+                "is_island_supported",
+                "open_island",
+                "close_island",
+                "set_island_always_on_top",
+                "resize_island",
+                "snap_island_to_edge",
             ]),
         ),
     )

@@ -96,6 +96,7 @@ pub async fn start_server(
     let app = Router::new()
         .route("/", get(serve_index))
         .route("/index.html", get(serve_index))
+        .route("/island.html", get(serve_island))
         .route("/app.js", get(serve_app_js))
         .route("/app.css", get(serve_app_css))
         .route("/immersive", get(serve_immersive_root))
@@ -233,6 +234,10 @@ fn serve_file_bytes(path: &Path, cache: &'static str) -> Response {
 
 async fn serve_index(State(state): State<ServerState>) -> Response {
     serve_file_bytes(&state.frontend_dir.join("index.html"), "no-cache")
+}
+
+async fn serve_island(State(state): State<ServerState>) -> Response {
+    serve_file_bytes(&state.frontend_dir.join("island.html"), "no-cache")
 }
 
 async fn serve_app_js(State(state): State<ServerState>) -> Response {

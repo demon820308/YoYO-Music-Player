@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-is-island-supported"
+description = "Enables the is_island_supported command without any pre-configured scope."
+commands.allow = ["is_island_supported"]
+
+[[permission]]
+identifier = "deny-is-island-supported"
+description = "Denies the is_island_supported command without any pre-configured scope."
+commands.deny = ["is_island_supported"]

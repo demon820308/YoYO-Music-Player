@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-snap-island-to-edge"
+description = "Enables the snap_island_to_edge command without any pre-configured scope."
+commands.allow = ["snap_island_to_edge"]
+
+[[permission]]
+identifier = "deny-snap-island-to-edge"
+description = "Denies the snap_island_to_edge command without any pre-configured scope."
+commands.deny = ["snap_island_to_edge"]

@@ -1,0 +1,616 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>YoYO Music Island</title>
+  <style>
+    :root {
+      --spring: cubic-bezier(0.22, 1, 0.36, 1);
+      --text: #f3f4f8;
+      --text-dim: rgba(243, 244, 248, 0.62);
+      --accent: #7aa2ff;
+    }
+
+    * { box-sizing: border-box; user-select: none; -webkit-user-select: none; }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: transparent;
+      color: var(--text);
+      font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", -apple-system, sans-serif;
+    }
+
+    .root {
+      width: 100%;
+      height: 100%;
+      padding: 28px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: flex-start;
+    }
+    .root.align-left { align-items: flex-start; }
+    .root.align-right { align-items: flex-end; }
+    .root.bottom { justify-content: flex-end; }
+
+    .island {
+      width: 268px;
+      display: flex;
+      flex-direction: column;
+      border-radius: 21px;
+      background: #0a0b0f;
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      box-shadow: 0 10px 24px rgba(0, 0, 0, 0.48), 0 1px 0 rgba(255, 255, 255, 0.06) inset;
+      overflow: hidden;
+      transition:
+        width 0.36s var(--spring),
+        border-radius 0.36s var(--spring),
+        background-color 0.22s ease,
+        border-color 0.2s ease;
+    }
+    .root.expanded:not(.vol-open) .island,
+    .root.lyrics-mode:not(.vol-open) .island {
+      border-radius: 25px;
+      border-color: rgba(255, 255, 255, 0.16);
+    }
+    .root.vol-open .island {
+      border-radius: 20px;
+    }
+    .root.bottom .island {
+      flex-direction: column-reverse;
+    }
+
+    .pill-row {
+      width: 100%;
+      height: 40px;
+      flex: 0 0 40px;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 0 8px 0 6px;
+      cursor: grab;
+      overflow: hidden;
+      transition:
+        height 0.36s var(--spring),
+        flex-basis 0.36s var(--spring),
+        padding 0.36s var(--spring),
+        gap 0.36s var(--spring);
+    }
+    .pill-row:active { cursor: grabbing; }
+    .root.expanded .pill-row,
+    .root.lyrics-mode .pill-row {
+      height: 48px;
+      flex-basis: 48px;
+      padding: 0 10px 0 8px;
+    }
+
+    .cover {
+      width: 30px;
+      height: 30px;
+      flex: 0 0 30px;
+      border-radius: 50%;
+      object-fit: cover;
+      background: #181a24;
+      box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.18);
+      animation: spin 9s linear infinite;
+      pointer-events: none;
+    }
+    .root.paused .cover { animation-play-state: paused; }
+    @keyframes spin { to { transform: rotate(360deg); } }
+
+    .meta {
+      flex: 1 1 auto;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      pointer-events: none;
+    }
+    .title {
+      font-size: 12.5px;
+      font-weight: 600;
+      line-height: 1.28;
+      color: #fff;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      transition: opacity 0.16s ease, transform 0.22s var(--spring), font-size 0.22s ease;
+    }
+    .root.lyrics-mode .title {
+      font-size: 13px;
+    }
+    .title.swap {
+      opacity: 0;
+      transform: translateY(3px);
+    }
+    .title.dim {
+      color: var(--text-dim);
+      font-weight: 500;
+    }
+    .artist {
+      height: 0;
+      opacity: 0;
+      margin-top: 0;
+      overflow: hidden;
+      font-size: 11px;
+      line-height: 1.3;
+      color: var(--text-dim);
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+      text-overflow: ellipsis;
+      transition:
+        height 0.34s var(--spring),
+        opacity 0.22s ease,
+        margin-top 0.34s var(--spring);
+    }
+    .root.expanded .artist,
+    .root.lyrics-mode .artist {
+      height: 15px;
+      opacity: 1;
+    }
+    .root.lyrics-mode .artist {
+      margin-top: 2px;
+    }
+
+    .eq {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 2px;
+      height: 14px;
+      width: 14px;
+      flex: 0 0 auto;
+      overflow: hidden;
+      opacity: 1;
+      pointer-events: none;
+      transition:
+        width 0.28s var(--spring),
+        opacity 0.2s ease,
+        margin 0.28s var(--spring);
+    }
+    .eq i {
+      display: block;
+      width: 2.5px;
+      flex: 0 0 2.5px;
+      border-radius: 99px;
+      background: var(--accent);
+      animation: eq 0.9s ease-in-out infinite alternate;
+    }
+    .eq i:nth-child(1) { height: 5px; animation-delay: 0s; }
+    .eq i:nth-child(2) { height: 12px; animation-delay: 0.2s; }
+    .eq i:nth-child(3) { height: 8px; animation-delay: 0.4s; }
+    .root.paused .eq i { animation: none; height: 4px; opacity: 0.5; }
+    .root.expanded .eq,
+    .root.lyrics-mode .eq {
+      width: 0;
+      margin: 0 -5px;
+      opacity: 0;
+    }
+    @keyframes eq { from { transform: scaleY(0.45); } to { transform: scaleY(1.1); } }
+
+    .controls {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      flex: 0 0 auto;
+      width: 0;
+      opacity: 0;
+      overflow: hidden;
+      pointer-events: none;
+      transition:
+        width 0.34s ease,
+        opacity 0.22s ease;
+    }
+    .root.expanded .controls {
+      width: 176px;
+      opacity: 1;
+      pointer-events: auto;
+    }
+
+    .ibtn {
+      width: 26px;
+      height: 26px;
+      flex: 0 0 26px;
+      border: 0;
+      padding: 0;
+      border-radius: 50%;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      background: rgba(255, 255, 255, 0.08);
+      color: var(--text);
+      font-size: 11px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.14s ease, color 0.14s ease, transform 0.14s ease;
+    }
+    .ibtn:hover { background: rgba(255, 255, 255, 0.18); color: #fff; transform: scale(1.06); }
+    .ibtn:active { transform: scale(0.92); }
+    .ibtn.active { color: #8ab4ff; background: rgba(122, 162, 255, 0.2); }
+    .ibtn.primary {
+      background: #fff;
+      color: #0c0d12;
+    }
+    .ibtn.primary:hover { background: #e8eeff; color: #0c0d12; }
+
+    .vol-row {
+      width: 100%;
+      height: 0;
+      opacity: 0;
+      overflow: hidden;
+      pointer-events: none;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 0 14px;
+      border-top: 1px solid transparent;
+      border-bottom: 1px solid transparent;
+      transition:
+        height 0.34s var(--spring),
+        opacity 0.22s ease,
+        border-color 0.2s ease;
+    }
+    .vol-row.open {
+      height: 34px;
+      opacity: 1;
+      pointer-events: auto;
+    }
+    .root:not(.bottom) .vol-row.open {
+      border-top-color: rgba(255, 255, 255, 0.08);
+    }
+    .root.bottom .vol-row.open {
+      border-bottom-color: rgba(255, 255, 255, 0.08);
+    }
+    .vol-slider {
+      flex: 1 1 auto;
+      min-width: 0;
+      accent-color: var(--accent);
+      height: 4px;
+      cursor: pointer;
+    }
+    .vol-pct {
+      width: 34px;
+      flex: 0 0 34px;
+      text-align: right;
+      font-size: 11px;
+      color: rgba(243, 244, 248, 0.78);
+      font-variant-numeric: tabular-nums;
+    }
+  </style>
+</head>
+<body>
+  <div id="root" class="root paused align-center">
+    <div id="island" class="island">
+      <div id="pill-row" class="pill-row" data-tauri-drag-region>
+        <img id="cover" class="cover" alt="" />
+        <div class="meta" data-tauri-drag-region>
+          <div id="title" class="title" data-tauri-drag-region>YoYO Music</div>
+          <div id="artist" class="artist" data-tauri-drag-region>00:00 / 00:00</div>
+        </div>
+        <span class="eq" aria-hidden="true"><i></i><i></i><i></i></span>
+        <div class="controls">
+          <button id="btn-prev" class="ibtn" type="button" title="上一首" aria-label="上一首">
+            <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 3.5L5.5 8l4.5 4.5"/></svg>
+          </button>
+          <button id="btn-next" class="ibtn" type="button" title="下一首" aria-label="下一首">
+            <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3.5L10.5 8 6 12.5"/></svg>
+          </button>
+          <button id="btn-lyrics" class="ibtn" type="button" title="切换歌词模式" aria-label="切换歌词模式">词</button>
+          <button id="btn-vol" class="ibtn" type="button" title="音量调节" aria-label="音量调节">
+            <svg id="vol-icon" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M2.5 6.2h2.5l3.2-2.6v8.8L5 9.8H2.5z" fill="currentColor" stroke="none"/>
+              <path id="vol-wave-1" d="M10.6 5.8a3.1 3.1 0 0 1 0 4.4"/>
+              <path id="vol-wave-2" d="M12.5 4a5.6 5.6 0 0 1 0 8"/>
+              <path id="vol-mute-x" d="M10.8 6.1l3.4 3.8M14.2 6.1l-3.4 3.8" style="display:none"/>
+            </svg>
+          </button>
+          <button id="btn-pin" class="ibtn active" type="button" title="置顶已开启" aria-label="切换置顶">
+            <svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M9.8 1.6l4.6 4.6-1.2 1.2-.8-.8-3.1 3.1.6 2.8-1.1 1.1-2.5-2.5-3.2 3.2-1-1 3.2-3.2-2.5-2.5 1.1-1.1 2.8.6 3.1-3.1-.8-.8 1.2-1.2z"/></svg>
+          </button>
+          <button id="btn-restore" class="ibtn" type="button" title="还原主窗口" aria-label="还原主窗口">
+            <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M9.5 2.5h4v4M13.5 2.5l-4.2 4.2M6.5 13.5h-4v-4M2.5 13.5l4.2-4.2"/>
+            </svg>
+          </button>
+        </div>
+        <button id="btn-play" class="ibtn primary" type="button" title="播放 / 暂停" aria-label="播放或暂停">
+          <svg id="icon-play" width="11" height="11" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true"><path d="M3.2 2.1l6.8 3.9-6.8 3.9V2.1z"/></svg>
+          <svg id="icon-pause" width="11" height="11" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true" style="display:none"><rect x="2.5" y="2.1" width="2.4" height="7.8" rx="0.7"/><rect x="7.1" y="2.1" width="2.4" height="7.8" rx="0.7"/></svg>
+        </button>
+      </div>
+
+      <div id="vol-row" class="vol-row">
+        <button id="btn-mute" class="ibtn" type="button" title="静音 / 取消静音" aria-label="静音或取消静音" style="width:22px;height:22px;flex-basis:22px;">
+          <svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M2.5 6.2h2.6l3.3-2.7v9l-3.3-2.7H2.5z"/></svg>
+        </button>
+        <input id="vol-slider" class="vol-slider" type="range" min="0" max="100" value="90" aria-label="音量" />
+        <span id="vol-pct" class="vol-pct">90%</span>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const invoke = window.__TAURI__?.core?.invoke;
+    const emit = window.__TAURI__?.event?.emit;
+    const listen = window.__TAURI__?.event?.listen;
+    const getWin = () => window.__TAURI__?.window?.getCurrentWindow?.();
+
+    const PIN_KEY = "yoyo.island.pin";
+    const LYRIC_KEY = "yoyo.island.lyrics";
+
+    const root = document.getElementById("root");
+    const islandEl = document.getElementById("island");
+    const coverEl = document.getElementById("cover");
+    const titleEl = document.getElementById("title");
+    const artistEl = document.getElementById("artist");
+    const iconPlay = document.getElementById("icon-play");
+    const iconPause = document.getElementById("icon-pause");
+    const lyricsBtn = document.getElementById("btn-lyrics");
+    const volBtn = document.getElementById("btn-vol");
+    const volWave1 = document.getElementById("vol-wave-1");
+    const volWave2 = document.getElementById("vol-wave-2");
+    const volMuteX = document.getElementById("vol-mute-x");
+    const pinBtn = document.getElementById("btn-pin");
+    const volRow = document.getElementById("vol-row");
+    const volSlider = document.getElementById("vol-slider");
+    const volPct = document.getElementById("vol-pct");
+
+    const ui = {
+      hovered: false,
+      showLyrics: false,
+      showVol: false,
+      draggingSlider: false,
+      pinned: true,
+      nearBottom: false,
+      align: "center",
+      snappingUntil: 0,
+      song: "YoYO Music",
+      artist: "",
+      album: "",
+      currentTime: 0,
+      duration: 0,
+      hasLyrics: false,
+      lyricText: "",
+      renderedPrimary: "",
+      volume: 0.9,
+      muted: false,
+    };
+
+    try {
+      ui.pinned = localStorage.getItem(PIN_KEY) !== "0";
+      ui.showLyrics = localStorage.getItem(LYRIC_KEY) === "1";
+    } catch {}
+
+    function fmtSec(sec) {
+      const s = Math.max(0, Math.floor(Number(sec) || 0));
+      const m = Math.floor(s / 60);
+      const r = s % 60;
+      return `${String(m).padStart(2, "0")}:${String(r).padStart(2, "0")}`;
+    }
+
+    function sendCmd(type, value) {
+      if (!emit) return;
+      void emit("island-cmd", value === undefined ? { type } : { type, value }).catch(() => {});
+    }
+
+    function applyDock(dock) {
+      if (!dock || typeof dock !== "object") return;
+      if (typeof dock.nearBottom === "boolean") ui.nearBottom = dock.nearBottom;
+      if (dock.align === "left" || dock.align === "right" || dock.align === "center") {
+        ui.align = dock.align;
+      }
+      root.classList.toggle("bottom", ui.nearBottom);
+      root.classList.toggle("align-left", ui.align === "left");
+      root.classList.toggle("align-right", ui.align === "right");
+      root.classList.toggle("align-center", ui.align === "center");
+    }
+
+    function computeSize() {
+      const expanded = ui.hovered || ui.showVol;
+      const width = expanded ? 468 : (ui.showLyrics ? 410 : 268);
+      let height = (expanded || ui.showLyrics) ? 50 : 42;
+      if (ui.showVol) height += 34;
+      return { width, height, expanded };
+    }
+
+    let primarySwapTimer = 0;
+    function renderText(animateLyric = false) {
+      if (ui.showLyrics) {
+        const line = ui.lyricText.trim();
+        const primary = line || (ui.hasLyrics ? "♪" : "暂无歌词");
+        const dim = !line && !ui.hasLyrics;
+        titleEl.classList.toggle("dim", dim);
+        artistEl.textContent = ui.artist ? `${ui.song} — ${ui.artist}` : ui.song;
+        if (primary !== ui.renderedPrimary) {
+          ui.renderedPrimary = primary;
+          clearTimeout(primarySwapTimer);
+          if (animateLyric) {
+            titleEl.classList.add("swap");
+            primarySwapTimer = setTimeout(() => {
+              titleEl.textContent = primary;
+              titleEl.classList.remove("swap");
+            }, 90);
+          } else {
+            titleEl.classList.remove("swap");
+            titleEl.textContent = primary;
+          }
+        }
+      } else {
+        clearTimeout(primarySwapTimer);
+        titleEl.classList.remove("swap", "dim");
+        const primary = ui.artist ? `${ui.song} · ${ui.artist}` : ui.song;
+        ui.renderedPrimary = primary;
+        titleEl.textContent = primary;
+        const timeStr = `${fmtSec(ui.currentTime)} / ${fmtSec(ui.duration)}`;
+        const subPrefix = ui.album && ui.album !== ui.song ? ui.album : "";
+        artistEl.textContent = subPrefix ? `${subPrefix} · ${timeStr}` : timeStr;
+      }
+    }
+
+    // Pure CSS animation inside the fixed transparent canvas; Rust only updates click-through hitbox.
+    function syncLayout() {
+      const { width, height, expanded } = computeSize();
+      islandEl.style.width = `${width}px`;
+      root.classList.toggle("expanded", expanded);
+      root.classList.toggle("lyrics-mode", ui.showLyrics);
+      root.classList.toggle("vol-open", ui.showVol);
+      applyDock({ nearBottom: ui.nearBottom, align: ui.align });
+      volRow.classList.toggle("open", ui.showVol);
+      lyricsBtn.classList.toggle("active", ui.showLyrics);
+      volBtn.classList.toggle("active", ui.showVol);
+      pinBtn.classList.toggle("active", ui.pinned);
+      pinBtn.title = ui.pinned ? "置顶已开启" : "置顶已关闭";
+      renderText(false);
+
+      if (invoke) {
+        void invoke("resize_island", {
+          width,
+          height,
+          anchorCenterX: ui.draggingSlider,
+        })
+          .then((dock) => applyDock(dock))
+          .catch(() => {});
+      }
+    }
+
+    function renderVolume() {
+      const muted = ui.muted || ui.volume <= 0;
+      const pct = muted ? 0 : Math.round(Math.max(0, Math.min(1, ui.volume)) * 100);
+      volSlider.value = String(pct);
+      volPct.textContent = `${pct}%`;
+      volWave1.style.display = muted ? "none" : "";
+      volWave2.style.display = muted || pct < 45 ? "none" : "";
+      volMuteX.style.display = muted ? "" : "none";
+    }
+
+    function applyState(s) {
+      if (!s) return;
+      if (s.coverUrl) coverEl.src = s.coverUrl;
+      ui.song = (s.title || "YoYO Music").trim();
+      ui.artist = (s.artist || "").trim();
+      ui.album = (s.album || "").trim();
+      ui.currentTime = Number(s.currentTime || 0);
+      ui.duration = Number(s.duration || 0);
+
+      const paused = Boolean(s.paused);
+      root.classList.toggle("paused", paused);
+      iconPlay.style.display = paused ? "" : "none";
+      iconPause.style.display = paused ? "none" : "";
+
+      if (typeof s.volume === "number" && Number.isFinite(s.volume)) ui.volume = s.volume;
+      if (typeof s.muted === "boolean") ui.muted = s.muted;
+      ui.hasLyrics = Boolean(s.hasLyrics);
+      ui.lyricText = String(s.lyric || "");
+      renderVolume();
+      renderText(true);
+    }
+
+    if (!listen) {
+      islandEl.addEventListener("mouseenter", () => { ui.hovered = true; syncLayout(); });
+      islandEl.addEventListener("mouseleave", () => { if (!ui.showVol) { ui.hovered = false; syncLayout(); } });
+    }
+
+    document.getElementById("btn-play").addEventListener("click", (e) => {
+      e.stopPropagation();
+      sendCmd("toggle-play");
+    });
+    document.getElementById("btn-prev").addEventListener("click", (e) => {
+      e.stopPropagation();
+      sendCmd("prev");
+    });
+    document.getElementById("btn-next").addEventListener("click", (e) => {
+      e.stopPropagation();
+      sendCmd("next");
+    });
+    lyricsBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      ui.showLyrics = !ui.showLyrics;
+      try { localStorage.setItem(LYRIC_KEY, ui.showLyrics ? "1" : "0"); } catch {}
+      syncLayout();
+    });
+    volBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      ui.showVol = !ui.showVol;
+      syncLayout();
+    });
+    document.getElementById("btn-mute").addEventListener("click", (e) => {
+      e.stopPropagation();
+      sendCmd("toggle-mute");
+    });
+    volSlider.addEventListener("pointerdown", () => {
+      ui.draggingSlider = true;
+      syncLayout();
+    });
+    const endSliderDrag = () => {
+      if (!ui.draggingSlider) return;
+      ui.draggingSlider = false;
+      syncLayout();
+    };
+    window.addEventListener("pointerup", endSliderDrag);
+    window.addEventListener("pointercancel", endSliderDrag);
+    volSlider.addEventListener("input", () => {
+      const v = Number(volSlider.value) / 100;
+      ui.volume = v;
+      ui.muted = v <= 0;
+      renderVolume();
+      sendCmd("set-volume", v);
+    });
+    pinBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      ui.pinned = !ui.pinned;
+      try { localStorage.setItem(PIN_KEY, ui.pinned ? "1" : "0"); } catch {}
+      pinBtn.classList.toggle("active", ui.pinned);
+      pinBtn.title = ui.pinned ? "置顶已开启" : "置顶已关闭";
+      void invoke?.("set_island_always_on_top", { on: ui.pinned }).catch(() => {});
+    });
+    document.getElementById("btn-restore").addEventListener("click", (e) => {
+      e.stopPropagation();
+      sendCmd("restore");
+    });
+
+    window.addEventListener("blur", () => {
+      ui.draggingSlider = false;
+      if (ui.showVol) {
+        ui.showVol = false;
+        syncLayout();
+      }
+    });
+
+    let snapTimer = 0;
+    const win = getWin();
+    if (win?.onMoved && invoke) {
+      void win.onMoved(() => {
+        if (Date.now() < ui.snappingUntil) return;
+        clearTimeout(snapTimer);
+        snapTimer = setTimeout(async () => {
+          if (Date.now() < ui.snappingUntil) return;
+          try {
+            ui.snappingUntil = Date.now() + 200;
+            const dock = await invoke("snap_island_to_edge");
+            applyDock(dock);
+          } catch {}
+        }, 140);
+      }).catch(() => {});
+    }
+
+    if (listen) {
+      void listen("island-state", (event) => applyState(event?.payload)).catch(() => {});
+      void listen("island-hover", (event) => {
+        const next = Boolean(event?.payload);
+        if (ui.hovered === next) return;
+        ui.hovered = next;
+        syncLayout();
+      }).catch(() => {});
+    }
+
+    renderVolume();
+    syncLayout();
+    sendCmd("request-state");
+  </script>
+</body>
+</html>

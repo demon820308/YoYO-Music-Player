@@ -8,6 +8,7 @@ mod sidecar;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, DragDropEvent, Emitter, Manager, RunEvent, WindowEvent};
@@ -21,6 +22,384 @@ use crate::sidecar::{path_eq, strip_verbatim_prefix, SidecarHandle};
 
 struct SharedStore(Arc<Mutex<LibraryStore>>);
 struct SharedSidecar(Mutex<Option<SidecarHandle>>);
+struct SharedPort(Mutex<u16>);
+
+const ISLAND_CANVAS_W: f64 = 524.0;
+const ISLAND_CANVAS_H: f64 = 170.0;
+const ISLAND_PAD: f64 = 28.0;
+const ISLAND_DEFAULT_W: f64 = 268.0;
+const ISLAND_DEFAULT_H: f64 = 42.0;
+
+#[derive(serde::Serialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct IslandDock {
+    near_bottom: bool,
+    align: &'static str,
+}
+
+#[derive(Clone, Copy)]
+struct IslandHitState {
+    vis_w: f64,
+    vis_h: f64,
+    dock: IslandDock,
+    keep_interactive: bool,
+    hovered: bool,
+    poller_started: bool,
+}
+
+impl Default for IslandHitState {
+    fn default() -> Self {
+        Self {
+            vis_w: ISLAND_DEFAULT_W,
+            vis_h: ISLAND_DEFAULT_H,
+            dock: IslandDock {
+                near_bottom: false,
+                align: "center",
+            },
+            keep_interactive: false,
+            hovered: false,
+            poller_started: false,
+        }
+    }
+}
+
+struct SharedIslandHit(Arc<Mutex<IslandHitState>>);
+
+fn island_visual_offset(vis_w: f64, vis_h: f64, dock: IslandDock) -> (f64, f64) {
+    let ox = match dock.align {
+        "left" => ISLAND_PAD,
+        "right" => (ISLAND_CANVAS_W - ISLAND_PAD - vis_w).max(ISLAND_PAD),
+        _ => ((ISLAND_CANVAS_W - vis_w) / 2.0).max(ISLAND_PAD),
+    };
+    let oy = if dock.near_bottom {
+        (ISLAND_CANVAS_H - ISLAND_PAD - vis_h).max(ISLAND_PAD)
+    } else {
+        ISLAND_PAD
+    };
+    (ox, oy)
+}
+
+fn show_main_hide_island(app: &AppHandle) {
+    if let Ok(mut st) = app.state::<SharedIslandHit>().0.lock() {
+        st.hovered = false;
+        st.keep_interactive = false;
+    }
+    if let Some(island) = app.get_webview_window("island") {
+        let _ = island.set_ignore_cursor_events(true);
+        let _ = island.hide();
+    }
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.show();
+        let _ = win.unminimize();
+        let _ = win.set_focus();
+    }
+}
+
+#[tauri::command]
+fn is_island_supported() -> bool {
+    cfg!(not(target_os = "linux"))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn start_island_hit_loop(app: AppHandle, hit_state: Arc<Mutex<IslandHitState>>) {
+    {
+        let mut st = hit_state.lock().unwrap();
+        if st.poller_started {
+            return;
+        }
+        st.poller_started = true;
+    }
+
+    // Native cursor hit-test over a fixed transparent canvas: zero OS window resizing on hover,
+    // full click-through outside the visible island pill.
+    std::thread::spawn(move || {
+        let mut ignoring = true;
+        let mut outside_since: Option<Instant> = None;
+        let mut last_win_pos: Option<(i32, i32)> = None;
+        let mut last_moved_at = Instant::now() - Duration::from_secs(10);
+
+        loop {
+            let Some(island) = app.get_webview_window("island") else {
+                if let Ok(mut st) = hit_state.lock() {
+                    st.poller_started = false;
+                }
+                break;
+            };
+            if !island.is_visible().unwrap_or(false) {
+                if !ignoring {
+                    let _ = island.set_ignore_cursor_events(true);
+                    ignoring = true;
+                }
+                outside_since = None;
+                last_win_pos = None;
+                std::thread::sleep(Duration::from_millis(120));
+                continue;
+            }
+
+            if let (Ok(cursor), Ok(win_pos), Ok(scale)) = (
+                island.cursor_position(),
+                island.inner_position(),
+                island.scale_factor(),
+            ) {
+                let cur_pos = (win_pos.x, win_pos.y);
+                if last_win_pos != Some(cur_pos) {
+                    if last_win_pos.is_some() {
+                        last_moved_at = Instant::now();
+                    }
+                    last_win_pos = Some(cur_pos);
+                }
+                let recently_moved = last_moved_at.elapsed() < Duration::from_millis(260);
+
+                let st = *hit_state.lock().unwrap();
+                let (ox, oy) = island_visual_offset(st.vis_w, st.vis_h, st.dock);
+                let lx = (cursor.x - win_pos.x as f64) / scale;
+                let ly = (cursor.y - win_pos.y as f64) / scale;
+                let pad = if st.hovered { 6.0 } else { 2.0 };
+                let inside = lx >= ox - pad
+                    && lx <= ox + st.vis_w + pad
+                    && ly >= oy - pad
+                    && ly <= oy + st.vis_h + pad;
+
+                if inside || st.keep_interactive || recently_moved {
+                    outside_since = None;
+                    if ignoring {
+                        let _ = island.set_ignore_cursor_events(false);
+                        ignoring = false;
+                    }
+                    if inside && !st.hovered {
+                        if let Ok(mut guard) = hit_state.lock() {
+                            guard.hovered = true;
+                        }
+                        let _ = island.emit("island-hover", true);
+                    }
+                } else {
+                    if !ignoring {
+                        let _ = island.set_ignore_cursor_events(true);
+                        ignoring = true;
+                    }
+                    if st.hovered {
+                        let since = *outside_since.get_or_insert_with(Instant::now);
+                        if since.elapsed() >= Duration::from_millis(200) {
+                            if let Ok(mut guard) = hit_state.lock() {
+                                guard.hovered = false;
+                            }
+                            outside_since = None;
+                            let _ = island.emit("island-hover", false);
+                        }
+                    }
+                }
+            }
+
+            std::thread::sleep(Duration::from_millis(16));
+        }
+    });
+}
+
+#[cfg(not(target_os = "linux"))]
+#[tauri::command]
+async fn open_island(app: AppHandle, always_on_top: Option<bool>) -> Result<IslandDock, String> {
+    let pin = always_on_top.unwrap_or(true);
+    let port = *app.state::<SharedPort>().0.lock().unwrap();
+    if port == 0 {
+        return Err("本地服务尚未就绪".to_string());
+    }
+
+    let hit_arc = app.state::<SharedIslandHit>().0.clone();
+    let dock = if let Some(existing) = app.get_webview_window("island") {
+        let cur_dock = {
+            let mut st = hit_arc.lock().unwrap();
+            st.hovered = false;
+            st.keep_interactive = false;
+            st.dock
+        };
+        let _ = existing.set_always_on_top(pin);
+        let _ = existing.set_ignore_cursor_events(true);
+        let _ = existing.emit("island-hover", false);
+        let _ = existing.show();
+        cur_dock
+    } else {
+        let url: tauri::Url = format!("http://127.0.0.1:{port}/island.html")
+            .parse()
+            .map_err(|e| format!("灵动岛地址无效: {e}"))?;
+
+        let (pos_x, pos_y) = {
+            let mon = app
+                .get_webview_window("main")
+                .and_then(|w| w.current_monitor().ok().flatten())
+                .or_else(|| app.primary_monitor().ok().flatten());
+            if let Some(m) = mon {
+                let scale = m.scale_factor();
+                let area = m.work_area();
+                let ax = area.position.x as f64 / scale;
+                let ay = area.position.y as f64 / scale;
+                let aw = area.size.width as f64 / scale;
+                let top_offset = 10.0;
+                (ax + (aw - ISLAND_CANVAS_W) / 2.0, ay + top_offset - ISLAND_PAD)
+            } else {
+                (200.0, 0.0)
+            }
+        };
+
+        let win = tauri::WebviewWindowBuilder::new(&app, "island", tauri::WebviewUrl::External(url))
+            .title("YoYO Music Island")
+            .inner_size(ISLAND_CANVAS_W, ISLAND_CANVAS_H)
+            .position(pos_x, pos_y)
+            .decorations(false)
+            .transparent(true)
+            .always_on_top(pin)
+            .skip_taskbar(true)
+            .resizable(false)
+            .shadow(false)
+            .focused(false)
+            .build()
+            .map_err(|e| format!("创建灵动岛窗口失败: {e}"))?;
+
+        let _ = win.set_ignore_cursor_events(true);
+
+        let app_clone = app.clone();
+        win.on_window_event(move |event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                show_main_hide_island(&app_clone);
+            }
+        });
+
+        start_island_hit_loop(app.clone(), hit_arc.clone());
+        hit_arc.lock().unwrap().dock
+    };
+
+    if let Some(main) = app.get_webview_window("main") {
+        let _ = main.hide();
+    }
+    Ok(dock)
+}
+
+#[cfg(target_os = "linux")]
+#[tauri::command]
+async fn open_island(_app: AppHandle, _always_on_top: Option<bool>) -> Result<IslandDock, String> {
+    Err("Linux 不支持灵动岛模式".to_string())
+}
+
+#[tauri::command]
+fn close_island(app: AppHandle) {
+    show_main_hide_island(&app);
+}
+
+#[tauri::command]
+fn set_island_always_on_top(app: AppHandle, on: bool) -> Result<(), String> {
+    if let Some(island) = app.get_webview_window("island") {
+        island
+            .set_always_on_top(on)
+            .map_err(|e| format!("设置置顶失败: {e}"))?;
+    }
+    Ok(())
+}
+
+// Updates logical hit-test bounds inside the fixed transparent canvas (no OS window resize).
+#[tauri::command]
+fn resize_island(
+    app: AppHandle,
+    width: f64,
+    height: f64,
+    anchor_center_x: bool,
+) -> Result<IslandDock, String> {
+    let hit = app.state::<SharedIslandHit>();
+    let (dock, hovered) = {
+        let mut st = hit.0.lock().unwrap();
+        st.vis_w = width.clamp(180.0, ISLAND_CANVAS_W - ISLAND_PAD * 2.0);
+        st.vis_h = height.clamp(36.0, ISLAND_CANVAS_H - ISLAND_PAD * 2.0);
+        st.keep_interactive = anchor_center_x;
+        (st.dock, st.hovered)
+    };
+    if hovered && width < 400.0 {
+        if let Some(island) = app.get_webview_window("island") {
+            let _ = island.emit("island-hover", true);
+        }
+    }
+    Ok(dock)
+}
+
+#[cfg(not(target_os = "linux"))]
+#[tauri::command]
+fn snap_island_to_edge(app: AppHandle) -> Result<IslandDock, String> {
+    let hit = app.state::<SharedIslandHit>();
+    let Some(island) = app.get_webview_window("island") else {
+        return Ok(hit.0.lock().unwrap().dock);
+    };
+    let (Ok(Some(mon)), Ok(pos)) = (island.current_monitor(), island.inner_position()) else {
+        return Ok(hit.0.lock().unwrap().dock);
+    };
+    let scale = mon.scale_factor();
+    let area = mon.work_area();
+    let threshold = (72.0 * scale).round();
+    let margin = (4.0 * scale).round();
+
+    let (vis_w, vis_h, old_dock) = {
+        let st = hit.0.lock().unwrap();
+        (st.vis_w, st.vis_h, st.dock)
+    };
+    let (old_ox, old_oy) = island_visual_offset(vis_w, vis_h, old_dock);
+    let vis_pw = vis_w * scale;
+    let vis_ph = vis_h * scale;
+
+    let vis_left = pos.x as f64 + old_ox * scale;
+    let vis_top = pos.y as f64 + old_oy * scale;
+    let vis_right = vis_left + vis_pw;
+    let vis_bottom = vis_top + vis_ph;
+
+    let min_x = area.position.x as f64;
+    let min_y = area.position.y as f64;
+    let max_x = (area.position.x + area.size.width as i32) as f64;
+    let max_y = (area.position.y + area.size.height as i32) as f64;
+    let area_mid_y = min_y + area.size.height as f64 / 2.0;
+
+    let (align, target_vis_left) = if (vis_left - min_x) <= threshold {
+        ("left", min_x + margin)
+    } else if (max_x - vis_right) <= threshold {
+        ("right", (max_x - margin - vis_pw).max(min_x))
+    } else {
+        (
+            "center",
+            vis_left.clamp(min_x + margin, (max_x - margin - vis_pw).max(min_x)),
+        )
+    };
+
+    let (near_bottom, target_vis_top) = if (vis_top - min_y) <= threshold {
+        (false, min_y + margin)
+    } else if (max_y - vis_bottom) <= threshold {
+        (true, (max_y - margin - vis_ph).max(min_y))
+    } else {
+        let nb = (vis_top + vis_ph / 2.0) > area_mid_y;
+        (
+            nb,
+            vis_top.clamp(min_y + margin, (max_y - margin - vis_ph).max(min_y)),
+        )
+    };
+
+    let new_dock = IslandDock { near_bottom, align };
+    let (new_ox, new_oy) = island_visual_offset(vis_w, vis_h, new_dock);
+    let nx = (target_vis_left - new_ox * scale).round() as i32;
+    let ny = (target_vis_top - new_oy * scale).round() as i32;
+
+    {
+        let mut st = hit.0.lock().unwrap();
+        st.dock = new_dock;
+    }
+
+    if nx != pos.x || ny != pos.y {
+        let _ = island.set_position(tauri::PhysicalPosition::new(nx, ny));
+    }
+    Ok(new_dock)
+}
+
+#[cfg(target_os = "linux")]
+#[tauri::command]
+fn snap_island_to_edge(_app: AppHandle) -> Result<IslandDock, String> {
+    Ok(IslandDock {
+        near_bottom: false,
+        align: "center",
+    })
+}
 
 fn cleanup_children(app: &AppHandle) {
     app.state::<AlignManager>().cancel();
@@ -112,11 +491,7 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
         .tooltip("YoYO Music")
         .on_menu_event(|app, event| match event.id.as_ref() {
             "show" => {
-                if let Some(win) = app.get_webview_window("main") {
-                    let _ = win.show();
-                    let _ = win.unminimize();
-                    let _ = win.set_focus();
-                }
+                show_main_hide_island(app);
             }
             "quit" => {
                 cleanup_children(app);
@@ -132,11 +507,7 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
             } = event
             {
                 let app = tray.app_handle();
-                if let Some(win) = app.get_webview_window("main") {
-                    let _ = win.show();
-                    let _ = win.unminimize();
-                    let _ = win.set_focus();
-                }
+                show_main_hide_island(app);
             }
         });
 
@@ -204,8 +575,20 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .manage(SharedStore(store.clone()))
         .manage(SharedSidecar(Mutex::new(None)))
+        .manage(SharedPort(Mutex::new(0)))
+        .manage(SharedIslandHit(Arc::new(Mutex::new(IslandHitState::default()))))
         .manage(align_manager.clone())
-        .invoke_handler(tauri::generate_handler![pick_folder, pick_audio_files, pick_lx_script])
+        .invoke_handler(tauri::generate_handler![
+            pick_folder,
+            pick_audio_files,
+            pick_lx_script,
+            is_island_supported,
+            open_island,
+            close_island,
+            set_island_always_on_top,
+            resize_island,
+            snap_island_to_edge
+        ])
         .setup(move |app| {
             if let Err(err) = setup_tray(app.handle()) {
                 eprintln!("tray setup skipped/failed: {err}");
@@ -229,6 +612,8 @@ pub fn run() {
             ))
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
 
+            *app.state::<SharedPort>().0.lock().unwrap() = port;
+
             if let Some(win) = app.get_webview_window("main") {
                 let url = format!("http://127.0.0.1:{port}/")
                     .parse()
@@ -238,6 +623,11 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| match event {
+            WindowEvent::CloseRequested { .. } if window.label() == "main" => {
+                let app = window.app_handle();
+                cleanup_children(app);
+                app.exit(0);
+            }
             WindowEvent::DragDrop(DragDropEvent::Drop { paths, .. }) => {
                 let app = window.app_handle().clone();
                 let store = app.state::<SharedStore>().0.clone();
@@ -258,4 +648,24 @@ pub fn run() {
             cleanup_children(app_handle);
         }
     });
+}
+
+#[cfg(test)]
+mod island_tests {
+    use super::*;
+
+    #[test]
+    fn visual_offset_anchors_all_edges() {
+        let top_center = IslandDock { near_bottom: false, align: "center" };
+        assert_eq!(island_visual_offset(268.0, 42.0, top_center), (128.0, 28.0));
+        assert_eq!(island_visual_offset(468.0, 50.0, top_center), (28.0, 28.0));
+
+        let bottom_left = IslandDock { near_bottom: true, align: "left" };
+        assert_eq!(island_visual_offset(268.0, 42.0, bottom_left), (28.0, 100.0));
+        assert_eq!(island_visual_offset(468.0, 114.0, bottom_left), (28.0, 28.0));
+
+        let bottom_right = IslandDock { near_bottom: true, align: "right" };
+        assert_eq!(island_visual_offset(268.0, 42.0, bottom_right), (228.0, 100.0));
+        assert_eq!(island_visual_offset(468.0, 50.0, bottom_right), (28.0, 92.0));
+    }
 }

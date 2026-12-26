@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-close-island"
+description = "Enables the close_island command without any pre-configured scope."
+commands.allow = ["close_island"]
+
+[[permission]]
+identifier = "deny-close-island"
+description = "Denies the close_island command without any pre-configured scope."
+commands.deny = ["close_island"]
