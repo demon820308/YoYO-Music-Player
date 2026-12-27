@@ -185,7 +185,46 @@
       <select id="audio-sink-select" class="field-input lx-select audio-tool-select" title="音频输出设备" aria-label="音频输出设备" hidden>
         <option value="">默认输出设备</option>
       </select>
+      <button id="btn-fx-toggle" class="pill-btn fx-toggle-btn" type="button" aria-expanded="false" aria-controls="fx-panel" title="音效增强设置">音效 ▾</button>
     </div>
+
+    <section id="fx-panel" class="fx-panel" hidden>
+      <div class="fx-row">
+        <select id="fx-preset-select" class="field-input lx-select audio-tool-select fx-preset-select" title="音效预设" aria-label="音效预设">
+          <option value="flat">原声</option>
+          <option value="pop">流行</option>
+          <option value="vocal">人声</option>
+          <option value="rock">摇滚</option>
+          <option value="bass">低音增强</option>
+          <option value="night">夜间均衡</option>
+          <option value="acg">ACG</option>
+          <option value="edm">电子</option>
+          <option value="jazz">爵士</option>
+          <option value="cinema">影院</option>
+          <option value="rap">说唱</option>
+          <option value="chill">轻音乐</option>
+          <option value="custom" disabled>自定义</option>
+        </select>
+        <button id="btn-fx-enabled" class="pill-btn fx-chip-btn" type="button" aria-pressed="false">均衡器：关</button>
+        <button id="btn-fx-reset" class="pill-btn fx-chip-btn" type="button" title="重置所有音效">重置</button>
+      </div>
+      <div class="fx-row fx-row-slider">
+        <label class="fx-label" for="fx-bass-range">低音</label>
+        <input id="fx-bass-range" class="fx-range" type="range" min="0" max="8" step="0.5" value="0" />
+        <span id="fx-bass-val" class="fx-val">0 dB</span>
+        <button id="btn-fx-night" class="pill-btn fx-chip-btn" type="button" aria-pressed="false" title="压缩动态范围，降低爆点响度">夜间模式</button>
+      </div>
+      <div class="fx-row fx-row-slider">
+        <label class="fx-label" for="fx-spatial-range">声场</label>
+        <input id="fx-spatial-range" class="fx-range" type="range" min="0" max="100" step="5" value="0" />
+        <span id="fx-spatial-val" class="fx-val">0%</span>
+      </div>
+      <div class="fx-row fx-row-slider">
+        <label class="fx-label" for="fx-reverb-range">混响</label>
+        <input id="fx-reverb-range" class="fx-range" type="range" min="0" max="40" step="2" value="0" />
+        <span id="fx-reverb-val" class="fx-val">0%</span>
+      </div>
+    </section>
 
     <footer class="drawer-footer">
       <span id="library-summary">0 首歌曲</span>

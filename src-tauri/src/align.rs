@@ -2,11 +2,14 @@ use ort::session::Session;
 use ort::value::Tensor;
 use pinyin::ToPinyin;
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::io::AsyncWriteExt;
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::{DecoderOptions, CODEC_TYPE_NULL};
 use symphonia::core::errors::Error as SymphoniaError;
@@ -22,6 +25,11 @@ use crate::sidecar::strip_verbatim_prefix;
 
 const SAMPLE_RATE: u32 = 16_000;
 const CHUNK_SECONDS: usize = 30;
+const MODEL_FILENAME: &str = "mms_fa_int8.onnx";
+const MODEL_DOWNLOAD_URL: &str =
+    "https://github.com/demon820308/YoYO-Music-Player/releases/download/models-v1/mms_fa_int8.onnx";
+const MODEL_SIZE_BYTES: u64 = 317_371_984;
+const MODEL_SHA256: &str = "3539321af3745f6d7baaa604d5f24da4cfb00055fab4fcbed80763e2e02be411";
 const DEFAULT_LABELS: [&str; 28] = [
     "-", "a", "i", "e", "n", "o", "u", "t", "s", "r", "m", "k", "l", "d", "g", "h", "y", "b", "p",
     "w", "c", "v", "j", "z", "f", "'", "q", "x",
@@ -34,6 +42,10 @@ pub struct AlignJobState {
     pub device_mode: String,
     pub stage: String,
     pub error: String,
+    pub download_percent: f64,
+    pub downloaded_bytes: u64,
+    pub total_bytes: u64,
+    pub source_label: String,
 }
 
 impl Default for AlignJobState {
@@ -44,6 +56,10 @@ impl Default for AlignJobState {
             device_mode: String::new(),
             stage: "idle".to_string(),
             error: String::new(),
+            download_percent: 0.0,
+            downloaded_bytes: 0,
+            total_bytes: 0,
+            source_label: String::new(),
         }
     }
 }
@@ -94,12 +110,12 @@ impl AlignManager {
         if raw_lyrics.trim().is_empty() {
             return Err("empty".to_string());
         }
-        let model_path = find_model(&sidecar_dir).ok_or_else(|| {
-            format!(
-                "未找到离线对齐模型 mms_fa_int8.onnx（可设置 YOYO_ALIGN_MODEL 或放到 {}）",
-                app_data_dir().join("models").display()
-            )
-        })?;
+        let existing_model = find_model(&sidecar_dir);
+        let initial_stage = if existing_model.is_some() {
+            "aligning"
+        } else {
+            "downloading"
+        };
 
         let cancel_flag = Arc::new(AtomicBool::new(false));
         let snapshot = {
@@ -112,14 +128,44 @@ impl AlignManager {
                 active: true,
                 track_id: track.id.clone(),
                 device_mode: "onnx-cpu".to_string(),
-                stage: "aligning".to_string(),
+                stage: initial_stage.to_string(),
                 error: String::new(),
+                download_percent: 0.0,
+                downloaded_bytes: 0,
+                total_bytes: if existing_model.is_some() {
+                    0
+                } else {
+                    MODEL_SIZE_BYTES
+                },
+                source_label: String::new(),
             };
             guard.state.clone()
         };
 
         let mgr = self.clone();
         tokio::spawn(async move {
+            let model_path = match existing_model {
+                Some(p) => p,
+                None => match download_model_with_mirrors(&mgr, &cancel_flag, &http).await {
+                    Ok(p) => {
+                        {
+                            let mut guard = mgr.inner.lock().unwrap();
+                            guard.state.stage = "aligning".to_string();
+                            guard.state.download_percent = 100.0;
+                        }
+                        p
+                    }
+                    Err(err) => {
+                        if cancel_flag.load(Ordering::SeqCst) {
+                            mgr.finish("cancelled", String::new());
+                        } else {
+                            mgr.finish("error", err);
+                        }
+                        return;
+                    }
+                },
+            };
+
             let result = run_align_task(
                 cancel_flag.clone(),
                 model_path,
@@ -183,10 +229,132 @@ fn find_model(sidecar_dir: &Path) -> Option<PathBuf> {
         }
     }
     let candidates = [
-        app_data_dir().join("models").join("mms_fa_int8.onnx"),
-        sidecar_dir.join("models").join("mms_fa_int8.onnx"),
+        app_data_dir().join("models").join(MODEL_FILENAME),
+        sidecar_dir.join("models").join(MODEL_FILENAME),
     ];
     candidates.into_iter().find(|p| p.is_file())
+}
+
+async fn download_model_with_mirrors(
+    mgr: &AlignManager,
+    cancelled: &AtomicBool,
+    http: &reqwest::Client,
+) -> Result<PathBuf, String> {
+    let models_dir = app_data_dir().join("models");
+    std::fs::create_dir_all(&models_dir).map_err(|e| format!("创建模型目录失败: {e}"))?;
+    let final_path = models_dir.join(MODEL_FILENAME);
+    let part_path = models_dir.join(format!("{MODEL_FILENAME}.part"));
+
+    let links = crate::updater::build_download_links(MODEL_DOWNLOAD_URL);
+    let mut last_err = String::from("下载离线对齐模型失败");
+
+    for link in links {
+        if cancelled.load(Ordering::SeqCst) {
+            return Err("cancelled".to_string());
+        }
+        {
+            let mut guard = mgr.inner.lock().unwrap();
+            guard.state.stage = "downloading".to_string();
+            guard.state.source_label = link.label.clone();
+            guard.state.downloaded_bytes = 0;
+            guard.state.total_bytes = MODEL_SIZE_BYTES;
+            guard.state.download_percent = 0.0;
+        }
+        match download_model_single(mgr, cancelled, http, &link.url, &part_path).await {
+            Ok(actual_sha) => {
+                if !actual_sha.eq_ignore_ascii_case(MODEL_SHA256) {
+                    let _ = std::fs::remove_file(&part_path);
+                    last_err = format!("{} 校验失败（SHA-256 不匹配）", link.label);
+                    continue;
+                }
+                if final_path.exists() {
+                    let _ = std::fs::remove_file(&final_path);
+                }
+                std::fs::rename(&part_path, &final_path)
+                    .map_err(|e| format!("保存模型文件失败: {e}"))?;
+                return Ok(final_path);
+            }
+            Err(err) => {
+                let _ = std::fs::remove_file(&part_path);
+                if cancelled.load(Ordering::SeqCst) {
+                    return Err("cancelled".to_string());
+                }
+                last_err = format!("{} 失败: {err}", link.label);
+            }
+        }
+    }
+
+    Err(format!(
+        "离线对齐模型下载失败（{last_err}）。可手动放置到 {}",
+        models_dir.display()
+    ))
+}
+
+async fn download_model_single(
+    mgr: &AlignManager,
+    cancelled: &AtomicBool,
+    http: &reqwest::Client,
+    url: &str,
+    part_path: &Path,
+) -> Result<String, String> {
+    let mut resp = http
+        .get(url)
+        .timeout(Duration::from_secs(600))
+        .send()
+        .await
+        .map_err(|e| format!("连接超时或被重置: {e}"))?;
+
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {}", resp.status().as_u16()));
+    }
+
+    let total = resp.content_length().unwrap_or(MODEL_SIZE_BYTES);
+    let mut file = tokio::fs::File::create(part_path)
+        .await
+        .map_err(|e| format!("创建临时模型文件失败: {e}"))?;
+    let mut hasher = Sha256::new();
+    let mut downloaded: u64 = 0;
+    let mut last_tick = Instant::now();
+
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("读取下载流中断: {e}"))?
+    {
+        if cancelled.load(Ordering::SeqCst) {
+            return Err("cancelled".to_string());
+        }
+        file.write_all(&chunk)
+            .await
+            .map_err(|e| format!("写入模型文件失败: {e}"))?;
+        hasher.update(&chunk);
+        downloaded += chunk.len() as u64;
+
+        let now = Instant::now();
+        if now.duration_since(last_tick) >= Duration::from_millis(200)
+            || (total > 0 && downloaded >= total)
+        {
+            let pct = if total > 0 {
+                ((downloaded as f64 / total as f64) * 100.0).min(100.0)
+            } else {
+                0.0
+            };
+            let mut guard = mgr.inner.lock().unwrap();
+            guard.state.downloaded_bytes = downloaded;
+            if total > 0 {
+                guard.state.total_bytes = total;
+            }
+            guard.state.download_percent = (pct * 10.0).round() / 10.0;
+            last_tick = now;
+        }
+    }
+
+    file.flush()
+        .await
+        .map_err(|e| format!("刷新模型文件失败: {e}"))?;
+    drop(file);
+
+    Ok(crate::updater::bytes_to_hex(&hasher.finalize()))
 }
 
 struct Vocab {
@@ -195,11 +363,15 @@ struct Vocab {
     char_to_id: HashMap<char, usize>,
 }
 
-fn load_vocab(model_path: &Path) -> Vocab {
-    let vocab_path = model_path
-        .parent()
-        .map(|d| d.join("mms_fa_vocab.json"))
-        .filter(|p| p.is_file());
+fn load_vocab(model_path: &Path, sidecar_dir: &Path) -> Vocab {
+    let vocab_path = [
+        model_path.parent().map(|d| d.join("mms_fa_vocab.json")),
+        Some(app_data_dir().join("models").join("mms_fa_vocab.json")),
+        Some(sidecar_dir.join("models").join("mms_fa_vocab.json")),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|p| p.is_file());
     let (sample_rate, blank_id, labels): (u32, usize, Vec<String>) = vocab_path
         .and_then(|p| std::fs::read_to_string(p).ok())
         .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
@@ -339,7 +511,7 @@ fn align_lyrics_onnx(
         return Err("歌词为空，无法对齐".to_string());
     }
 
-    let vocab = load_vocab(model_path);
+    let vocab = load_vocab(model_path, sidecar_dir);
     let mut wav = decode_audio_mono(audio_path, vocab.sample_rate)?;
     if wav.is_empty() {
         return Err("音频时长无效".to_string());
@@ -929,7 +1101,7 @@ mod tests {
 
     #[test]
     fn tokenizer_handles_chinese_and_english() {
-        let vocab = load_vocab(Path::new("__nonexistent__.onnx"));
+        let vocab = load_vocab(Path::new("__nonexistent__.onnx"), Path::new("__none__"));
         let ids = text_to_token_ids("[00:12.34]<00:12.50>你好 Hello!", &vocab);
         assert!(!ids.is_empty());
         assert!(ids.iter().all(|&id| id != vocab.blank_id));
@@ -959,5 +1131,14 @@ mod tests {
         let sidecar = Path::new("/tmp/app/sidecar");
         let cands = ort_dylib_candidates(model, sidecar);
         assert!(cands.contains(&sidecar.join("runtime").join(ort_dylib_filename())));
+    }
+
+    #[test]
+    fn model_download_mirrors_and_sha_are_valid() {
+        assert_eq!(MODEL_SHA256.len(), 64);
+        assert!(MODEL_SHA256.bytes().all(|b| b.is_ascii_hexdigit()));
+        let links = crate::updater::build_download_links(MODEL_DOWNLOAD_URL);
+        assert!(links.len() >= 2);
+        assert!(links.last().unwrap().url == MODEL_DOWNLOAD_URL);
     }
 }

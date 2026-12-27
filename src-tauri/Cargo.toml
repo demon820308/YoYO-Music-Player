@@ -1,6 +1,6 @@
 [package]
 name = "yoyo-music"
-version = "0.2.0"
+version = "0.2.1"
 description = "Standalone immersive music player powered by Folia renderer"
 authors = ["YoYO Music"]
 license = "MIT"

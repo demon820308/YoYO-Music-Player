@@ -130,7 +130,18 @@ jobs:
           args: --bundles ${{ matrix.bundles }}
           tagName: v__VERSION__
           releaseName: YoYO Music v__VERSION__
-          releaseBody: See the assets below to download YoYO Music.
+          releaseBody: |
+            ## v0.2.1 更新说明
+
+            ### 新增功能
+            - **音效增强面板**：新增 12 种音效预设（原声、流行、人声、摇滚、低音增强、夜间均衡、ACG、电子、爵士、影院、说唱、轻音乐）与自定义调节，支持 10 段均衡器、低音增强（0–8 dB）、M/S 立体声声场扩展（0–100%）、卷积混响（0–40%）、夜间动态范围压缩、自动前置增益防削波以及播放/暂停平滑淡入淡出。
+            - **全新沉浸式歌词动效**：
+              - **甲骨矩阵（Matrix × Oracle Bone）**：甲骨文代码雨与从右向左纵排青铜金歌词瀑布。
+              - **落英缤纷（Peach Blossom）**：日/夜双主题水彩桃花底图（自动联动日光/暗色模式）、丁达尔体积光束、多层飘落桃花瓣与诗意横/竖排歌词编排。
+            - **离线逐字对齐模型自动下载**：首次使用本地离线逐字歌词对齐时，自动从 GitHub Releases（含多镜像回退）下载 `mms_fa_int8.onnx` 模型，支持实时下载进度显示与 SHA-256 完整性校验。
+
+            ### 打包与构建优化
+            - 安装包与 Windows 便携版均内置 `mms_fa_vocab.json` 词表文件，开箱即可自动拉取对齐模型。
           releaseDraft: false
           prerelease: false
 
@@ -141,11 +152,12 @@ jobs:
           $version = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
           $zipName = "YoYO-Music_${version}_x64-portable.zip"
           $outDir = "portable/YoYO-Music"
-          New-Item -ItemType Directory -Force -Path "$outDir/assets", "$outDir/sidecar" | Out-Null
+          New-Item -ItemType Directory -Force -Path "$outDir/assets", "$outDir/sidecar", "$outDir/sidecar/models" | Out-Null
           Copy-Item "src-tauri/target/release/yoyo-music.exe" "$outDir/"
           Copy-Item "assets/immersive" "$outDir/assets/immersive" -Recurse
           Copy-Item "frontend" "$outDir/frontend" -Recurse
           Copy-Item "sidecar/music-bridge.cjs", "sidecar/lxmusic.cjs", "sidecar/align-lyrics.py" "$outDir/sidecar/"
+          Copy-Item "sidecar/models/mms_fa_vocab.json" "$outDir/sidecar/models/mms_fa_vocab.json"
           Copy-Item "sidecar/node_modules" "$outDir/sidecar/node_modules" -Recurse
           Copy-Item "sidecar/runtime" "$outDir/sidecar/runtime" -Recurse
           Compress-Archive -Path "$outDir/*" -DestinationPath $zipName -Force

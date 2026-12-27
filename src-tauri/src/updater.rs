@@ -664,7 +664,7 @@ pub fn verify_ed25519_signature(
         .map_err(|_| "Ed25519 签名不匹配，文件内容可能已被篡改".to_string())
 }
 
-fn build_download_links(original_url: &str) -> Vec<DownloadLink> {
+pub(crate) fn build_download_links(original_url: &str) -> Vec<DownloadLink> {
     DOWNLOAD_MIRRORS
         .iter()
         .map(|(label, prefix)| {
@@ -797,7 +797,7 @@ fn hash_file_sha256(path: &Path) -> Result<String, String> {
     Ok(bytes_to_hex(&hasher.finalize()))
 }
 
-fn bytes_to_hex(bytes: &[u8]) -> String {
+pub(crate) fn bytes_to_hex(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for b in bytes {
         use std::fmt::Write;

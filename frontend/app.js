@@ -1,3 +1,6 @@
+import { createMatrixOracleVisualizer } from "./matrix-oracle.js";
+import { createPeachBlossomVisualizer } from "./peach-blossom.js";
+
 const $ = (id) => document.getElementById(id);
 
 const audio = $("main-audio");
@@ -19,9 +22,13 @@ const LOOP_KEY = "yoyo_music_loop";
 const VOL_KEY = "yoyo_music_vol";
 const LAST_TRACK_KEY = "yoyo_music_last_track";
 const LAST_QUEUE_SOURCE_KEY = "yoyo_music_queue_source";
+const AUDIO_FX_KEY = "yoyo_music_audio_fx";
 const UPDATE_AUTO_CHECK_KEY = "yoyo_music_update_auto_check";
 const UPDATE_LAST_CHECK_KEY = "yoyo_music_update_last_check";
 const UPDATE_IGNORED_VERSION_KEY = "yoyo_music_update_ignored_version";
+const CUSTOM_VIS_MODE_KEY = "yoyo_custom_visualizer_mode";
+const MATRIX_ORACLE_MODE = "matrix-oracle";
+const PEACH_BLOSSOM_MODE = "peach-blossom";
 const UPDATE_CHECK_COOLDOWN_MS = 12 * 60 * 60 * 1000;
 const LOOP_MODES = ["all", "one", "shuffle"];
 const EQ_FREQS = [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
@@ -105,9 +112,211 @@ const subscribers = new Set();
 let audioCtx = null;
 let analyser = null;
 let freqData = null;
+let preampNode = null;
+let bassBoostNode = null;
+let limiterNode = null;
+let fadeGainNode = null;
+let widenerLL = null;
+let widenerLR = null;
+let widenerRL = null;
+let widenerRR = null;
+let convolverNode = null;
+let reverbDryNode = null;
+let reverbWetNode = null;
+let pauseFadeTimer = 0;
 let eqFilters = [];
 let eqEnabled = false;
 let eqGains = new Array(10).fill(0);
+let bassBoostDb = 0;
+let spatialWidth = 0;
+let reverbMix = 0;
+let nightMode = false;
+
+const AUDIO_FX_PRESETS = {
+  flat: { enabled: false, gains: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0], bassBoost: 0, spatialWidth: 0, reverbMix: 0, nightMode: false },
+  pop: { enabled: true, gains: [1, 2, 3, 1, 0, -1, 1, 2, 3, 2], bassBoost: 2, spatialWidth: 15, reverbMix: 0, nightMode: false },
+  vocal: { enabled: true, gains: [-2, -1, 0, 2, 4, 4, 2, 0, -1, -2], bassBoost: 0, spatialWidth: 10, reverbMix: 8, nightMode: false },
+  rock: { enabled: true, gains: [4, 3, 2, 0, -1, 0, 2, 3, 4, 3], bassBoost: 3, spatialWidth: 25, reverbMix: 5, nightMode: false },
+  bass: { enabled: true, gains: [6, 5, 3, 1, 0, 0, 0, 1, 2, 1], bassBoost: 6, spatialWidth: 15, reverbMix: 0, nightMode: false },
+  night: { enabled: true, gains: [1, 0, -1, 0, 1, 1, 0, -1, -2, -2], bassBoost: 0, spatialWidth: 0, reverbMix: 0, nightMode: true },
+  acg: { enabled: true, gains: [2, 2, 1, 0, 1, 2, 3, 4, 4, 3], bassBoost: 2, spatialWidth: 25, reverbMix: 8, nightMode: false },
+  edm: { enabled: true, gains: [5, 4, 2, 0, -2, -1, 1, 3, 4, 3], bassBoost: 5, spatialWidth: 40, reverbMix: 10, nightMode: false },
+  jazz: { enabled: true, gains: [2, 2, 1, 1, 0, 0, 1, 2, 2, 1], bassBoost: 1, spatialWidth: 30, reverbMix: 15, nightMode: false },
+  cinema: { enabled: true, gains: [5, 4, 2, 0, -1, 1, 2, 3, 3, 2], bassBoost: 5, spatialWidth: 75, reverbMix: 22, nightMode: false },
+  rap: { enabled: true, gains: [5, 4, 3, 1, -1, 0, 2, 2, 1, 1], bassBoost: 5, spatialWidth: 15, reverbMix: 0, nightMode: false },
+  chill: { enabled: true, gains: [1, 1, 0, 0, 1, 1, 2, 2, 2, 1], bassBoost: 0, spatialWidth: 35, reverbMix: 18, nightMode: false },
+};
+
+function matchAudioFxPreset() {
+  for (const [key, p] of Object.entries(AUDIO_FX_PRESETS)) {
+    if (
+      p.enabled === eqEnabled &&
+      p.bassBoost === bassBoostDb &&
+      p.spatialWidth === spatialWidth &&
+      p.reverbMix === reverbMix &&
+      p.nightMode === nightMode &&
+      p.gains.every((v, i) => v === eqGains[i])
+    ) {
+      return key;
+    }
+  }
+  return "custom";
+}
+
+function syncAudioFxUi() {
+  const toggleBtn = $("btn-fx-toggle");
+  if (toggleBtn) toggleBtn.classList.toggle("active", eqEnabled || nightMode);
+  const enabledBtn = $("btn-fx-enabled");
+  if (enabledBtn) {
+    enabledBtn.classList.toggle("active", eqEnabled);
+    enabledBtn.setAttribute("aria-pressed", String(eqEnabled));
+    enabledBtn.textContent = eqEnabled ? "均衡器：开" : "均衡器：关";
+  }
+  const nightBtn = $("btn-fx-night");
+  if (nightBtn) {
+    nightBtn.classList.toggle("active", nightMode);
+    nightBtn.setAttribute("aria-pressed", String(nightMode));
+  }
+  const bassRange = $("fx-bass-range");
+  if (bassRange) bassRange.value = String(bassBoostDb);
+  const bassVal = $("fx-bass-val");
+  if (bassVal) bassVal.textContent = `${bassBoostDb % 1 === 0 ? bassBoostDb : bassBoostDb.toFixed(1)} dB`;
+  const spatialRange = $("fx-spatial-range");
+  if (spatialRange) spatialRange.value = String(spatialWidth);
+  const spatialVal = $("fx-spatial-val");
+  if (spatialVal) spatialVal.textContent = `${Math.round(spatialWidth)}%`;
+  const reverbRange = $("fx-reverb-range");
+  if (reverbRange) reverbRange.value = String(reverbMix);
+  const reverbVal = $("fx-reverb-val");
+  if (reverbVal) reverbVal.textContent = `${Math.round(reverbMix)}%`;
+  const presetSel = $("fx-preset-select");
+  if (presetSel) presetSel.value = matchAudioFxPreset();
+}
+
+function fadeInAudio(ms = 20) {
+  if (pauseFadeTimer) {
+    clearTimeout(pauseFadeTimer);
+    pauseFadeTimer = 0;
+  }
+  if (!fadeGainNode || !audioCtx) return;
+  const t = audioCtx.currentTime;
+  const g = fadeGainNode.gain;
+  g.cancelScheduledValues(t);
+  g.setValueAtTime(Math.max(0.001, Math.min(g.value, 0.25)), t);
+  g.linearRampToValueAtTime(1, t + ms / 1000);
+}
+
+function pauseWithFade(ms = 20) {
+  if (pauseFadeTimer) {
+    clearTimeout(pauseFadeTimer);
+    pauseFadeTimer = 0;
+  }
+  if (audio.paused) return;
+  if (!fadeGainNode || !audioCtx) {
+    audio.pause();
+    return;
+  }
+  const t = audioCtx.currentTime;
+  const g = fadeGainNode.gain;
+  g.cancelScheduledValues(t);
+  g.setValueAtTime(g.value, t);
+  g.linearRampToValueAtTime(0.001, t + ms / 1000);
+  pauseFadeTimer = setTimeout(() => {
+    pauseFadeTimer = 0;
+    audio.pause();
+    if (fadeGainNode && audioCtx) {
+      fadeGainNode.gain.setValueAtTime(1, audioCtx.currentTime);
+    }
+  }, ms + 5);
+}
+
+function loadAudioFx() {
+  try {
+    const raw = localStorage.getItem(AUDIO_FX_KEY);
+    if (!raw) return;
+    const saved = JSON.parse(raw);
+    if (typeof saved.enabled === "boolean") eqEnabled = saved.enabled;
+    if (Array.isArray(saved.gains) && saved.gains.length === 10) {
+      eqGains = saved.gains.map((g) => Math.max(-12, Math.min(12, Number(g) || 0)));
+    }
+    if (Number.isFinite(Number(saved.bassBoost))) {
+      bassBoostDb = Math.max(0, Math.min(8, Number(saved.bassBoost)));
+    }
+    if (Number.isFinite(Number(saved.spatialWidth))) {
+      spatialWidth = Math.max(0, Math.min(100, Number(saved.spatialWidth)));
+    }
+    if (Number.isFinite(Number(saved.reverbMix))) {
+      reverbMix = Math.max(0, Math.min(40, Number(saved.reverbMix)));
+    }
+    if (typeof saved.nightMode === "boolean") nightMode = saved.nightMode;
+  } catch {}
+}
+
+function saveAudioFx() {
+  try {
+    localStorage.setItem(
+      AUDIO_FX_KEY,
+      JSON.stringify({ enabled: eqEnabled, gains: eqGains, bassBoost: bassBoostDb, spatialWidth, reverbMix, nightMode })
+    );
+  } catch {}
+}
+
+function calcPreampGain() {
+  if (!eqEnabled) return 1;
+  const maxEq = Math.max(0, ...eqGains);
+  const widthAtten = spatialWidth > 0 ? (spatialWidth / 100) * 2 : 0;
+  const attenDb = Math.min(18, maxEq + bassBoostDb * 0.6 + widthAtten);
+  return Math.pow(10, -attenDb / 20);
+}
+
+function createImpulseResponse(ctx, seconds = 1.4, decay = 2.6) {
+  const rate = ctx.sampleRate;
+  const length = Math.max(1, Math.floor(rate * seconds));
+  const preDelay = Math.floor(rate * 0.012);
+  const buf = ctx.createBuffer(2, length, rate);
+  for (let ch = 0; ch < 2; ch++) {
+    const data = buf.getChannelData(ch);
+    for (let i = preDelay; i < length; i++) {
+      const t = (i - preDelay) / Math.max(1, length - preDelay);
+      data[i] = (Math.random() * 2 - 1) * Math.pow(1 - t, decay);
+    }
+  }
+  return buf;
+}
+
+function applyAudioEffects(immediate = false) {
+  if (!audioCtx) return;
+  const t = audioCtx.currentTime;
+  const setParam = (param, val, tc = 0.015) => {
+    if (!param) return;
+    if (immediate) param.setValueAtTime(val, t);
+    else param.setTargetAtTime(val, t, tc);
+  };
+  setParam(preampNode?.gain, calcPreampGain());
+  setParam(bassBoostNode?.gain, eqEnabled ? bassBoostDb : 0);
+  if (eqFilters.length === 10) {
+    eqFilters.forEach((f, i) => setParam(f.gain, eqEnabled ? eqGains[i] : 0));
+  }
+  // M/S 等效矩阵：k=0 时原样直通，单声道人声始终居中。
+  const k = eqEnabled ? (spatialWidth / 100) * 0.45 : 0;
+  setParam(widenerLL?.gain, 1 + k);
+  setParam(widenerLR?.gain, -k);
+  setParam(widenerRL?.gain, -k);
+  setParam(widenerRR?.gain, 1 + k);
+  const mix = eqEnabled ? reverbMix / 100 : 0;
+  setParam(reverbDryNode?.gain, 1 - mix * 0.35);
+  setParam(reverbWetNode?.gain, mix);
+  if (limiterNode) {
+    // 夜间模式使用更低阈值与中等压缩比均衡响度；平时仅作防爆音软限幅。
+    setParam(limiterNode.threshold, nightMode ? -18 : -2, 0.03);
+    setParam(limiterNode.knee, nightMode ? 12 : 6, 0.03);
+    setParam(limiterNode.ratio, nightMode ? 5 : 12, 0.03);
+    setParam(limiterNode.attack, nightMode ? 0.005 : 0.003, 0.03);
+    setParam(limiterNode.release, nightMode ? 0.18 : 0.1, 0.03);
+  }
+}
+
+loadAudioFx();
 let toastTimer = 0;
 let lastMediaMetaKey = "";
 let skipTimer = 0;
@@ -191,26 +400,85 @@ function ensureAnalyser() {
     analyser.maxDecibels = -12;
     analyser.smoothingTimeConstant = 0.52;
     const src = audioCtx.createMediaElementSource(audio);
+    // 频谱分流在 EQ 之前，避免可视化随均衡器/前级衰减失真。
+    src.connect(analyser);
+
+    preampNode = audioCtx.createGain();
+    bassBoostNode = audioCtx.createBiquadFilter();
+    bassBoostNode.type = "lowshelf";
+    bassBoostNode.frequency.value = 90;
+
     eqFilters = EQ_FREQS.map((freq, idx) => {
       const f = audioCtx.createBiquadFilter();
       f.type = idx === 0 ? "lowshelf" : idx === 9 ? "highshelf" : "peaking";
       f.frequency.value = freq;
       if (idx > 0 && idx < 9) f.Q.value = 1.4;
-      f.gain.value = eqEnabled ? eqGains[idx] : 0;
       return f;
     });
+
+    limiterNode = audioCtx.createDynamicsCompressor();
+    fadeGainNode = audioCtx.createGain();
+    fadeGainNode.gain.value = 1;
+
     let node = src;
+    node.connect(preampNode);
+    node = preampNode;
+    node.connect(bassBoostNode);
+    node = bassBoostNode;
     eqFilters.forEach((f) => {
       node.connect(f);
       node = f;
     });
-    node.connect(analyser);
-    analyser.connect(audioCtx.destination);
+
+    const splitter = audioCtx.createChannelSplitter(2);
+    const merger = audioCtx.createChannelMerger(2);
+    widenerLL = audioCtx.createGain();
+    widenerLR = audioCtx.createGain();
+    widenerRL = audioCtx.createGain();
+    widenerRR = audioCtx.createGain();
+    node.connect(splitter);
+    splitter.connect(widenerLL, 0);
+    splitter.connect(widenerRL, 0);
+    splitter.connect(widenerLR, 1);
+    splitter.connect(widenerRR, 1);
+    widenerLL.connect(merger, 0, 0);
+    widenerLR.connect(merger, 0, 0);
+    widenerRL.connect(merger, 0, 1);
+    widenerRR.connect(merger, 0, 1);
+
+    convolverNode = audioCtx.createConvolver();
+    convolverNode.buffer = createImpulseResponse(audioCtx);
+    const reverbLp = audioCtx.createBiquadFilter();
+    reverbLp.type = "lowpass";
+    reverbLp.frequency.value = 5500;
+    reverbDryNode = audioCtx.createGain();
+    reverbWetNode = audioCtx.createGain();
+    merger.connect(reverbDryNode);
+    reverbDryNode.connect(limiterNode);
+    merger.connect(convolverNode);
+    convolverNode.connect(reverbLp);
+    reverbLp.connect(reverbWetNode);
+    reverbWetNode.connect(limiterNode);
+
+    limiterNode.connect(fadeGainNode);
+    fadeGainNode.connect(audioCtx.destination);
+    applyAudioEffects(true);
     freqData = new Uint8Array(analyser.frequencyBinCount);
     if (audioCtx.state === "suspended") audioCtx.resume().catch(() => {});
   } catch {
     audioCtx = null;
     analyser = null;
+    preampNode = null;
+    bassBoostNode = null;
+    widenerLL = null;
+    widenerLR = null;
+    widenerRL = null;
+    widenerRR = null;
+    convolverNode = null;
+    reverbDryNode = null;
+    reverbWetNode = null;
+    limiterNode = null;
+    fadeGainNode = null;
     freqData = null;
   }
   return analyser;
@@ -236,15 +504,33 @@ function getAudioEnergy() {
   return { power, bass, lowMid, mid, vocal, treble, active: bass + mid + vocal > 0.008, spectrum: freqData };
 }
 
+function setAudioEffects(opts = {}) {
+  if (typeof opts.enabled === "boolean") eqEnabled = opts.enabled;
+  if (Array.isArray(opts.gains) && opts.gains.length === 10) {
+    eqGains = opts.gains.map((g) => Math.max(-12, Math.min(12, Number(g) || 0)));
+  }
+  if (opts.bassBoost !== undefined && Number.isFinite(Number(opts.bassBoost))) {
+    bassBoostDb = Math.max(0, Math.min(8, Number(opts.bassBoost)));
+  }
+  if (opts.spatialWidth !== undefined && Number.isFinite(Number(opts.spatialWidth))) {
+    spatialWidth = Math.max(0, Math.min(100, Number(opts.spatialWidth)));
+  }
+  if (opts.reverbMix !== undefined && Number.isFinite(Number(opts.reverbMix))) {
+    reverbMix = Math.max(0, Math.min(40, Number(opts.reverbMix)));
+  }
+  if (typeof opts.nightMode === "boolean") nightMode = opts.nightMode;
+  saveAudioFx();
+  applyAudioEffects();
+  syncAudioFxUi();
+  return getAudioEffects();
+}
+
+function getAudioEffects() {
+  return { enabled: eqEnabled, gains: [...eqGains], bassBoost: bassBoostDb, spatialWidth, reverbMix, nightMode };
+}
+
 function setEqualizer(enabled, gains) {
-  eqEnabled = Boolean(enabled);
-  if (Array.isArray(gains) && gains.length === 10) {
-    eqGains = gains.map((g) => Math.max(-12, Math.min(12, Number(g) || 0)));
-  }
-  if (eqFilters.length === 10 && audioCtx) {
-    const t = audioCtx.currentTime;
-    eqFilters.forEach((f, i) => f.gain.setTargetAtTime(eqEnabled ? eqGains[i] : 0, t, 0.015));
-  }
+  setAudioEffects({ enabled: Boolean(enabled), gains });
 }
 
 function getTabBaseTracks() {
@@ -659,6 +945,7 @@ function handlePlayFailure(msg) {
 }
 
 function playAudioWithFeedback() {
+  fadeInAudio();
   audio.play().catch((err) => {
     if (err?.name === "AbortError") return;
     if (err?.name === "NotAllowedError") {
@@ -813,7 +1100,7 @@ function togglePlay() {
   } else {
     clearTimeout(skipTimer);
     skipTimer = 0;
-    audio.pause();
+    pauseWithFade();
   }
   notifySubscribers();
 }
@@ -956,6 +1243,7 @@ function installBridge() {
       const d = audio.duration || 0;
       const target = Math.max(0, Number(sec) || 0);
       audio.currentTime = d > 0 ? Math.min(d, target) : target;
+      if (!audio.paused) fadeInAudio(18);
       notifySubscribers();
     },
     setVolume,
@@ -969,6 +1257,8 @@ function installBridge() {
       if (id) void selectTrack(id, true);
     },
     setEqualizer,
+    setAudioEffects,
+    getAudioEffects,
     setSleepTimer,
     setAudioOutputDevice,
     shuffle: shuffleQueue,
@@ -1071,12 +1361,20 @@ function installBridge() {
 
 function startAlignPolling() {
   if (alignPollTimer) clearInterval(alignPollTimer);
+  let lastStage = "";
   alignPollTimer = setInterval(async () => {
     try {
       const res = await apiJson("/api/lyrics/align/status");
       const aj = res.align_job || {};
       if (aj.active) {
+        if (aj.stage === "downloading" && lastStage !== "downloading") {
+          showToast("首次使用自动对齐，正在下载离线模型（约 303 MB）…");
+        } else if (aj.stage === "aligning" && lastStage === "downloading") {
+          showToast("模型下载完成，正在对齐歌词…");
+        }
+        lastStage = aj.stage || "";
         state.alignJob = aj;
+        notifySubscribers();
         return;
       }
       clearInterval(alignPollTimer);
@@ -3138,9 +3436,67 @@ function bindAudioTools() {
       void refreshAudioOutputDevices();
     });
   }
+
+  const fxToggle = $("btn-fx-toggle");
+  const fxPanel = $("fx-panel");
+  if (fxToggle && fxPanel) {
+    fxToggle.addEventListener("click", () => {
+      const open = fxPanel.hidden;
+      fxPanel.hidden = !open;
+      fxToggle.setAttribute("aria-expanded", String(open));
+      fxToggle.textContent = open ? "音效 ▴" : "音效 ▾";
+    });
+  }
+  const fxPreset = $("fx-preset-select");
+  if (fxPreset) {
+    fxPreset.addEventListener("change", () => {
+      const p = AUDIO_FX_PRESETS[fxPreset.value];
+      if (p) setAudioEffects(p);
+    });
+  }
+  const fxEnabledBtn = $("btn-fx-enabled");
+  if (fxEnabledBtn) {
+    fxEnabledBtn.addEventListener("click", () => setAudioEffects({ enabled: !eqEnabled }));
+  }
+  const fxNightBtn = $("btn-fx-night");
+  if (fxNightBtn) {
+    fxNightBtn.addEventListener("click", () => setAudioEffects({ nightMode: !nightMode }));
+  }
+  const fxBassRange = $("fx-bass-range");
+  if (fxBassRange) {
+    fxBassRange.addEventListener("input", () => {
+      const val = Number(fxBassRange.value) || 0;
+      // 拖动低音滑块时自动开启均衡器，避免用户调完以为没生效。
+      setAudioEffects({ enabled: val > 0 ? true : eqEnabled, bassBoost: val });
+    });
+  }
+  const fxSpatialRange = $("fx-spatial-range");
+  if (fxSpatialRange) {
+    fxSpatialRange.addEventListener("input", () => {
+      const val = Number(fxSpatialRange.value) || 0;
+      setAudioEffects({ enabled: val > 0 ? true : eqEnabled, spatialWidth: val });
+    });
+  }
+  const fxReverbRange = $("fx-reverb-range");
+  if (fxReverbRange) {
+    fxReverbRange.addEventListener("input", () => {
+      const val = Number(fxReverbRange.value) || 0;
+      setAudioEffects({ enabled: val > 0 ? true : eqEnabled, reverbMix: val });
+    });
+  }
+  const fxReset = $("btn-fx-reset");
+  if (fxReset) {
+    fxReset.addEventListener("click", () => {
+      setAudioEffects(AUDIO_FX_PRESETS.flat);
+      showToast("音效已重置为原声");
+    });
+  }
+  syncAudioFxUi();
 }
 
 const VISUALIZER_MODES = [
+  { mode: MATRIX_ORACLE_MODE, label: "甲骨矩阵", sub: "Matrix" },
+  { mode: PEACH_BLOSSOM_MODE, label: "落英缤纷", sub: "Peach" },
   { mode: "tune", label: "调谐", sub: "Tune" },
   { mode: "sonnet", label: "商籁", sub: "Sonnet" },
   { mode: "tempera", label: "凝彩", sub: "Tempera" },
@@ -3356,7 +3712,68 @@ function searchByArtist(track) {
   renderTracks();
 }
 
+function getCustomVisualizerSnapshot() {
+  const t = currentTrack();
+  return {
+    trackId: t ? t.id : "",
+    title: t ? t.title : "YoYO Music",
+    artist: t ? formatTrackArtist(t) : "",
+    currentTime: Number(audio.currentTime || 0),
+    paused: audio.paused || audio.ended,
+    energy: getAudioEnergy(),
+    lyrics: state.parsedLyrics,
+    tlyrics: state.parsedTLyrics,
+  };
+}
+
+const CUSTOM_VISUALIZERS = {
+  [MATRIX_ORACLE_MODE]: createMatrixOracleVisualizer(getCustomVisualizerSnapshot),
+  [PEACH_BLOSSOM_MODE]: createPeachBlossomVisualizer(getCustomVisualizerSnapshot),
+};
+
+let customVisualizerMode = (() => {
+  try {
+    const saved = localStorage.getItem(CUSTOM_VIS_MODE_KEY) || "";
+    return Object.prototype.hasOwnProperty.call(CUSTOM_VISUALIZERS, saved) ? saved : "";
+  } catch {
+    return "";
+  }
+})();
+let syncingFoliaMode = false;
+
+function stopAllCustomVisualizers(exceptMode = "") {
+  for (const [key, vis] of Object.entries(CUSTOM_VISUALIZERS)) {
+    if (key !== exceptMode) vis.stop();
+  }
+}
+
+function setFoliaModeQuietly(mode) {
+  try {
+    const store = frame.contentWindow?.__YOYO_VIS_STORE__;
+    const st = store?.getState?.();
+    if (!st || typeof st.handleSetVisualizerMode !== "function" || st.visualizerMode === mode) return;
+    syncingFoliaMode = true;
+    try {
+      st.handleSetVisualizerMode(mode);
+    } finally {
+      syncingFoliaMode = false;
+    }
+  } catch {}
+}
+
+function syncCustomVisualizer() {
+  const active = CUSTOM_VISUALIZERS[customVisualizerMode];
+  stopAllCustomVisualizers(customVisualizerMode);
+  if (active) {
+    setFoliaModeQuietly("still");
+    if (frame.contentDocument?.body) {
+      active.start(frame.contentDocument);
+    }
+  }
+}
+
 function getCurrentVisualizerMode() {
+  if (CUSTOM_VISUALIZERS[customVisualizerMode]) return customVisualizerMode;
   try {
     const mode = frame.contentWindow?.__YOYO_VIS_STORE__?.getState?.()?.visualizerMode;
     if (mode) return mode;
@@ -3372,6 +3789,25 @@ function setVisualizerMode(mode) {
   if (!mode) return;
   const info = VISUALIZER_MODES.find((m) => m.mode === mode);
   const label = info ? info.label : mode;
+
+  if (CUSTOM_VISUALIZERS[mode]) {
+    customVisualizerMode = mode;
+    try {
+      localStorage.setItem(CUSTOM_VIS_MODE_KEY, mode);
+    } catch {}
+    syncCustomVisualizer();
+    showToast(`歌词样式：${label}`);
+    return;
+  }
+
+  if (customVisualizerMode) {
+    customVisualizerMode = "";
+    try {
+      localStorage.removeItem(CUSTOM_VIS_MODE_KEY);
+    } catch {}
+    stopAllCustomVisualizers();
+  }
+
   try {
     const setter = frame.contentWindow?.__YOYO_VIS_STORE__?.getState?.()?.handleSetVisualizerMode;
     if (typeof setter === "function") {
@@ -3542,15 +3978,43 @@ function attachImmersiveFrameHooks() {
   doc.__yoyoCtxHooked = true;
 
   // Bridge Folia's visualizer zustand store without hardcoding build hashes or minified export names.
+  const bindStoreSubscription = () => {
+    const store = win.__YOYO_VIS_STORE__;
+    if (!store || store.__yoyoSubbed || typeof store.subscribe !== "function") return;
+    store.__yoyoSubbed = true;
+    store.subscribe((next, prev) => {
+      if (
+        !syncingFoliaMode &&
+        customVisualizerMode &&
+        next?.visualizerMode &&
+        next.visualizerMode !== prev?.visualizerMode
+      ) {
+        customVisualizerMode = "";
+        try {
+          localStorage.removeItem(CUSTOM_VIS_MODE_KEY);
+        } catch {}
+        stopAllCustomVisualizers();
+      }
+    });
+    if (CUSTOM_VISUALIZERS[customVisualizerMode]) {
+      syncCustomVisualizer();
+    }
+  };
+  win.addEventListener("yoyo-vis-store-ready", bindStoreSubscription);
+
   const storeLink = doc.querySelector('link[rel="modulepreload"][href*="useVisualizerSettingsStore-"]');
   if (storeLink) {
     const href = storeLink.getAttribute("href");
     if (href) {
       const s = doc.createElement("script");
       s.type = "module";
-      s.textContent = `import * as m from ${JSON.stringify(href)}; const st = Object.values(m).find(v => typeof v === "function" && typeof v.getState === "function" && typeof v.getState()?.handleSetVisualizerMode === "function"); if (st) window.__YOYO_VIS_STORE__ = st;`;
+      s.textContent = `import * as m from ${JSON.stringify(href)}; const st = Object.values(m).find(v => typeof v === "function" && typeof v.getState === "function" && typeof v.getState()?.handleSetVisualizerMode === "function"); if (st) { window.__YOYO_VIS_STORE__ = st; window.dispatchEvent(new CustomEvent("yoyo-vis-store-ready")); }`;
       doc.head?.appendChild(s);
     }
+  }
+  bindStoreSubscription();
+  if (CUSTOM_VISUALIZERS[customVisualizerMode]) {
+    syncCustomVisualizer();
   }
 
   doc.addEventListener("pointerdown", () => {
