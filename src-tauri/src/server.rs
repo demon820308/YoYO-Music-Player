@@ -38,13 +38,15 @@ fn referer_for_url(url: &str) -> Option<&'static str> {
 }
 
 use crate::library::{
-    app_data_dir, load_store, read_local_cover, read_local_lyrics, read_remote_cover,
-    read_remote_lyrics, save_local_lyrics, save_remote_cover, save_remote_lyrics, save_store,
-    scan_folder, scan_single_file, LibraryStore, TrackRecord,
+    app_data_dir, default_storage_dir, load_store, probe_audio_duration, read_local_cover,
+    read_local_lyrics, read_remote_cover, read_remote_lyrics, save_local_lyrics,
+    save_remote_cover, save_remote_lyrics, save_store, scan_folder, scan_single_file,
+    LibraryStore, TrackRecord,
 };
 use crate::align::AlignManager;
 use crate::navidrome::{self, NavidromeConfig};
 use crate::sidecar::{path_eq, start_sidecar, strip_verbatim_prefix, SidecarHandle};
+use crate::updater::UpdateManager;
 use crate::{ai_theme, lyric_proxy};
 
 #[derive(Clone)]
@@ -54,13 +56,14 @@ pub struct ServerState {
     pub sidecar_dir: PathBuf,
     pub store: Arc<Mutex<LibraryStore>>,
     pub online_tracks: Arc<Mutex<HashMap<String, TrackRecord>>>,
-    pub online_audio_cache: Arc<Mutex<HashMap<String, (String, Instant)>>>,
+    pub online_audio_cache: Arc<Mutex<HashMap<String, (String, bool, Instant)>>>,
     pub cover_miss_cache: Arc<Mutex<HashMap<String, Instant>>>,
     pub cover_search_sem: Arc<Semaphore>,
     pub sidecar: Arc<Mutex<Option<SidecarHandle>>>,
     pub sidecar_restart_lock: Arc<tokio::sync::Mutex<()>>,
     pub listen_port: Arc<AtomicU16>,
     pub align_manager: AlignManager,
+    pub update_manager: UpdateManager,
     pub http: reqwest::Client,
     pub http_local: reqwest::Client,
     pub http_insecure: reqwest::Client,
@@ -88,6 +91,7 @@ pub async fn start_server(
         sidecar_restart_lock: Arc::new(tokio::sync::Mutex::new(())),
         listen_port: listen_port.clone(),
         align_manager,
+        update_manager: UpdateManager::new(),
         http: reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(12))
             .read_timeout(Duration::from_secs(30))
@@ -130,6 +134,7 @@ pub async fn start_server(
         .route("/api/library/folders/remove", post(remove_folder))
         .route("/api/library/files/add", post(add_files))
         .route("/api/library/rescan", post(rescan_library))
+        .route("/api/library/storage-dir", post(set_storage_dir))
         .route("/api/library/navidrome/config", post(set_navidrome_config))
         .route("/api/library/navidrome/search", post(search_navidrome))
         .route("/api/library/tracks/:id/like", post(toggle_like))
@@ -146,6 +151,12 @@ pub async fn start_server(
         )
         .route("/api/lyrics/align/status", get(align_lyrics_status))
         .route("/api/lyrics/align/cancel", post(align_lyrics_cancel))
+        .route("/api/update/info", get(update_info))
+        .route("/api/update/check", get(update_check))
+        .route("/api/update/download", post(update_download))
+        .route("/api/update/status", get(update_status))
+        .route("/api/update/cancel", post(update_cancel))
+        .route("/api/update/install", post(update_install))
         .route("/api/online/health", get(online_health))
         .route("/api/online/:provider/status", get(online_status))
         .route("/api/online/:provider/qr/start", post(online_qr_start))
@@ -657,6 +668,56 @@ async fn search_navidrome(
     }
 }
 
+#[derive(Deserialize)]
+struct StorageDirReq {
+    #[serde(default)]
+    path: Option<String>,
+}
+
+async fn set_storage_dir(
+    State(state): State<ServerState>,
+    Json(req): Json<StorageDirReq>,
+) -> Response {
+    let next_dir = match req.path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => {
+            let p = PathBuf::from(raw);
+            if !p.is_absolute() {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": "存储目录必须是绝对路径" })),
+                )
+                    .into_response();
+            }
+            if let Err(e) = fs::create_dir_all(&p) {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": format!("无法创建目录: {e}") })),
+                )
+                    .into_response();
+            }
+            let clean = strip_verbatim_prefix(fs::canonicalize(&p).unwrap_or(p))
+                .to_string_lossy()
+                .to_string();
+            Some(clean)
+        }
+        None => None,
+    };
+
+    let view = {
+        let mut store = state.store.lock().unwrap();
+        store.storage_dir = next_dir;
+        if let Err(e) = save_store(&store) {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": e })),
+            )
+                .into_response();
+        }
+        store.to_view()
+    };
+    (StatusCode::OK, Json(view)).into_response()
+}
+
 async fn toggle_like(State(state): State<ServerState>, AxumPath(id): AxumPath<String>) -> Response {
     let online_cand = state.online_tracks.lock().unwrap().get(&id).cloned();
     let liked = {
@@ -1057,6 +1118,31 @@ async fn online_playlist_tracks(
 struct DownloadReq {
     quality: Option<String>,
     dir: Option<String>,
+    #[serde(default)]
+    subdir: Option<String>,
+    #[serde(default)]
+    allow_preview: bool,
+    #[serde(default)]
+    like_on_done: bool,
+}
+
+fn storage_subdir_name(source: &str, subdir: Option<&str>) -> &'static str {
+    match subdir.map(str::trim) {
+        Some("liked") => "我的收藏",
+        Some("lxmusic") => "洛雪下载",
+        Some("online") => "在线下载",
+        _ => {
+            if source == "lxmusic" {
+                "洛雪下载"
+            } else {
+                "在线下载"
+            }
+        }
+    }
+}
+
+fn is_likely_preview_duration(expected_sec: f64, actual_sec: f64) -> bool {
+    expected_sec >= 90.0 && actual_sec > 1.0 && actual_sec <= 65.0 && actual_sec < expected_sec * 0.6
 }
 
 fn online_source_to_lx_platform(source: &str) -> Option<&'static str> {
@@ -1105,25 +1191,25 @@ async fn resolve_online_audio_url(
     state: &ServerState,
     track: &TrackRecord,
     quality: Option<&str>,
-) -> Result<(String, bool), (StatusCode, String)> {
+) -> Result<(String, bool, bool), (StatusCode, String)> {
     let cache_key = match quality {
         Some(q) if !q.is_empty() => format!("{}|{q}", track.id),
         _ => track.id.clone(),
     };
-    let cached_url = state
+    let cached = state
         .online_audio_cache
         .lock()
         .unwrap()
         .get(&cache_key)
-        .and_then(|(u, ts)| {
+        .and_then(|(u, is_preview, ts)| {
             if ts.elapsed() < ONLINE_AUDIO_CACHE_TTL {
-                Some(u.clone())
+                Some((u.clone(), *is_preview))
             } else {
                 None
             }
         });
-    if let Some(u) = cached_url {
-        return Ok((u, true));
+    if let Some((u, is_preview)) = cached {
+        return Ok((u, true, is_preview));
     }
     let mut meta = track.meta.clone().unwrap_or_else(|| json!({}));
     if let Some(obj) = meta.as_object_mut() {
@@ -1162,8 +1248,8 @@ async fn resolve_online_audio_url(
                     .online_audio_cache
                     .lock()
                     .unwrap()
-                    .insert(cache_key, (u.clone(), Instant::now()));
-                return Ok((u, false));
+                    .insert(cache_key, (u.clone(), false, Instant::now()));
+                return Ok((u, false, false));
             }
             if !u.is_empty() {
                 preview_url = Some(u);
@@ -1189,8 +1275,8 @@ async fn resolve_online_audio_url(
                 .online_audio_cache
                 .lock()
                 .unwrap()
-                .insert(cache_key, (fb_url.clone(), Instant::now()));
-            return Ok((fb_url, false));
+                .insert(cache_key, (fb_url.clone(), false, Instant::now()));
+            return Ok((fb_url, false, false));
         }
     }
 
@@ -1199,8 +1285,8 @@ async fn resolve_online_audio_url(
             .online_audio_cache
             .lock()
             .unwrap()
-            .insert(cache_key, (u.clone(), Instant::now()));
-        return Ok((u, false));
+            .insert(cache_key, (u.clone(), true, Instant::now()));
+        return Ok((u, false, true));
     }
 
     Err(primary_err.unwrap_or((StatusCode::BAD_GATEWAY, "获取播放地址失败".to_string())))
@@ -1267,19 +1353,29 @@ async fn download_track_audio(
     let Some(track) = track else {
         return (StatusCode::NOT_FOUND, Json(json!({ "error": "歌曲不存在" }))).into_response();
     };
-    if track.source != "lxmusic" {
+    if !is_online_source(&track.source) {
         return (
             StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "当前仅支持下载洛雪音源歌曲" })),
+            Json(json!({ "error": "仅支持下载在线歌曲" })),
         )
             .into_response();
     }
-    let (requested_quality, requested_dir) = body
-        .map(|Json(req)| (req.quality, req.dir))
-        .unwrap_or((None, None));
-    let dl_dir = match requested_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let req = body.map(|Json(r)| r).unwrap_or_default();
+    let requested_quality = req.quality;
+    let allow_preview = req.allow_preview;
+    let like_on_done = req.like_on_done;
+    let subdir_name = storage_subdir_name(&track.source, req.subdir.as_deref());
+
+    let configured_root = state.store.lock().unwrap().storage_dir.clone();
+    let base_root = match req
+        .dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| configured_root.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+    {
         Some(raw) => {
-            let p = std::path::PathBuf::from(raw);
+            let p = PathBuf::from(raw);
             if !p.is_absolute() {
                 return (
                     StatusCode::BAD_REQUEST,
@@ -1289,11 +1385,9 @@ async fn download_track_audio(
             }
             p
         }
-        None => dirs::audio_dir()
-            .or_else(dirs::download_dir)
-            .map(|d| d.join("YoYO Music"))
-            .unwrap_or_else(|| app_data_dir().join("downloads")),
+        None => default_storage_dir(),
     };
+    let dl_dir = base_root.join(subdir_name);
     if let Err(e) = fs::create_dir_all(&dl_dir) {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1310,7 +1404,7 @@ async fn download_track_audio(
         )
         .await;
 
-        let (mut stream_url, from_cache) =
+        let (mut stream_url, from_cache, is_preview) =
             match resolve_online_audio_url(&state, &track, requested_quality.as_deref()).await {
                 Ok(res) => res,
                 Err((_, msg)) => {
@@ -1318,14 +1412,38 @@ async fn download_track_audio(
                     return;
                 }
             };
+        if is_preview && !allow_preview {
+            write_ndjson(
+                &mut writer,
+                json!({
+                    "type": "preview_confirm",
+                    "reason": "api",
+                    "message": "当前音源仅获取到试听版，是否仍要下载？"
+                }),
+            )
+            .await;
+            return;
+        }
         let mut resp = match send_online_audio_request(&state, &stream_url, None).await {
             Ok(r) if r.status().is_success() => r,
             other => {
                 evict_online_audio_cache(&state, &track.id, requested_quality.as_deref());
                 if from_cache {
-                    if let Ok((fresh_url, _)) =
+                    if let Ok((fresh_url, _, fresh_preview)) =
                         resolve_online_audio_url(&state, &track, requested_quality.as_deref()).await
                     {
+                        if fresh_preview && !allow_preview {
+                            write_ndjson(
+                                &mut writer,
+                                json!({
+                                    "type": "preview_confirm",
+                                    "reason": "api",
+                                    "message": "当前音源仅获取到试听版，是否仍要下载？"
+                                }),
+                            )
+                            .await;
+                            return;
+                        }
                         stream_url = fresh_url;
                         match send_online_audio_request(&state, &stream_url, None).await {
                             Ok(r) if r.status().is_success() => r,
@@ -1455,6 +1573,29 @@ async fn download_track_audio(
             return;
         }
 
+        if !allow_preview {
+            if let Some(actual_dur) = probe_audio_duration(&tmp) {
+                if is_likely_preview_duration(track.duration, actual_dur) {
+                    let _ = fs::remove_file(&tmp);
+                    write_ndjson(
+                        &mut writer,
+                        json!({
+                            "type": "preview_confirm",
+                            "reason": "duration",
+                            "actual_duration": actual_dur.round() as u64,
+                            "expected_duration": track.duration.round() as u64,
+                            "message": format!(
+                                "检测到该音频实际仅约 {} 秒（疑似试听版），是否仍要下载？",
+                                actual_dur.round() as u64
+                            )
+                        }),
+                    )
+                    .await;
+                    return;
+                }
+            }
+        }
+
         write_ndjson(
             &mut writer,
             json!({
@@ -1477,20 +1618,32 @@ async fn download_track_audio(
             return;
         }
 
-        let dest_str = dest.to_string_lossy().to_string();
-        let scanned = scan_single_file(&dest, None);
-        if let Some(ref rec) = scanned {
+        let dl_dir_clean = strip_verbatim_prefix(fs::canonicalize(&dl_dir).unwrap_or_else(|_| dl_dir.clone()))
+            .to_string_lossy()
+            .to_string();
+        let dest_str = strip_verbatim_prefix(fs::canonicalize(&dest).unwrap_or_else(|_| dest.clone()))
+            .to_string_lossy()
+            .to_string();
+        let scanned = scan_single_file(&dest, Some(&dl_dir_clean));
+        let library_state = if let Some(ref rec) = scanned {
             let mut store = state.store.lock().unwrap();
-            if !store
-                .standalone_files
-                .iter()
-                .any(|x| path_eq(x, &dest_str))
-            {
-                store.standalone_files.push(dest_str.clone());
+            if !store.folders.iter().any(|x| path_eq(x, &dl_dir_clean)) {
+                store.folders.push(dl_dir_clean.clone());
+            }
+            let was_liked = store.liked_ids.contains(&track.id);
+            if like_on_done || was_liked {
+                store.liked_ids.remove(&track.id);
+                store.liked_ids.insert(rec.id.clone());
+                store
+                    .tracks
+                    .retain(|t| !(t.id == track.id && is_online_source(&t.source)));
             }
             store.upsert_tracks(vec![rec.clone()]);
             let _ = save_store(&store);
-        }
+            Some(store.to_view())
+        } else {
+            None
+        };
 
         write_ndjson(
             &mut writer,
@@ -1498,6 +1651,8 @@ async fn download_track_audio(
                 "type": "done",
                 "ok": true,
                 "path": dest_str,
+                "subdir": subdir_name,
+                "state": library_state,
                 "track": scanned
             }),
         )
@@ -1569,7 +1724,7 @@ async fn stream_track_audio(
     if is_online_source(&track.source) {
         let quality = query.get("quality").map(|s| s.as_str());
         let range = req_headers.get(header::RANGE);
-        let (stream_url, from_cache) = match resolve_online_audio_url(&state, &track, quality).await
+        let (stream_url, from_cache, _) = match resolve_online_audio_url(&state, &track, quality).await
         {
             Ok(res) => res,
             Err((st, msg)) => return (st, msg).into_response(),
@@ -1583,7 +1738,7 @@ async fn stream_track_audio(
         if needs_retry {
             evict_online_audio_cache(&state, &track.id, quality);
             if from_cache {
-                if let Ok((fresh_url, _)) = resolve_online_audio_url(&state, &track, quality).await
+                if let Ok((fresh_url, _, _)) = resolve_online_audio_url(&state, &track, quality).await
                 {
                     return match send_online_audio_request(&state, &fresh_url, range).await {
                         Ok(resp) => {
@@ -2314,6 +2469,71 @@ async fn align_lyrics_cancel(State(state): State<ServerState>) -> Response {
         .into_response()
 }
 
+async fn update_info(State(state): State<ServerState>) -> Response {
+    (
+        StatusCode::OK,
+        Json(json!({
+            "current_version": crate::updater::CURRENT_VERSION,
+            "download": state.update_manager.status(),
+        })),
+    )
+        .into_response()
+}
+
+async fn update_check(State(state): State<ServerState>) -> Response {
+    match state.update_manager.check_update().await {
+        Ok(res) => (StatusCode::OK, Json(res)).into_response(),
+        Err(err) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "error": err })),
+        )
+            .into_response(),
+    }
+}
+
+async fn update_download(State(state): State<ServerState>) -> Response {
+    match state.update_manager.start_download() {
+        Ok(status) => (StatusCode::OK, Json(json!({ "ok": true, "download": status }))).into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": err })),
+        )
+            .into_response(),
+    }
+}
+
+async fn update_status(State(state): State<ServerState>) -> Response {
+    (
+        StatusCode::OK,
+        Json(json!({ "download": state.update_manager.status() })),
+    )
+        .into_response()
+}
+
+async fn update_cancel(State(state): State<ServerState>) -> Response {
+    let status = state.update_manager.cancel();
+    (
+        StatusCode::OK,
+        Json(json!({ "ok": true, "download": status })),
+    )
+        .into_response()
+}
+
+async fn update_install(State(state): State<ServerState>) -> Response {
+    match state.update_manager.install_ready_update() {
+        Ok(message) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "message": message, "download": state.update_manager.status() })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": err })),
+        )
+            .into_response(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2364,5 +2584,16 @@ mod tests {
         assert_eq!(online_source_to_lx_platform("bodian"), Some("kw"));
         assert_eq!(online_source_to_lx_platform("lxmusic"), None);
         assert_eq!(online_source_to_lx_platform("local"), None);
+    }
+
+    #[test]
+    fn storage_subdir_and_preview_duration_helpers() {
+        assert_eq!(storage_subdir_name("lxmusic", None), "洛雪下载");
+        assert_eq!(storage_subdir_name("netease", None), "在线下载");
+        assert_eq!(storage_subdir_name("qq", Some("liked")), "我的收藏");
+        assert!(is_likely_preview_duration(240.0, 30.0));
+        assert!(is_likely_preview_duration(180.0, 60.0));
+        assert!(!is_likely_preview_duration(240.0, 238.0));
+        assert!(!is_likely_preview_duration(50.0, 48.0));
     }
 }

@@ -123,6 +123,7 @@ impl AlignManager {
             let result = run_align_task(
                 cancel_flag.clone(),
                 model_path,
+                sidecar_dir,
                 track.clone(),
                 raw_lyrics,
                 http,
@@ -254,6 +255,7 @@ impl Drop for TempAudioGuard {
 async fn run_align_task(
     cancelled: Arc<AtomicBool>,
     model_path: PathBuf,
+    sidecar_dir: PathBuf,
     track: TrackRecord,
     raw_lyrics: String,
     http: reqwest::Client,
@@ -316,7 +318,7 @@ async fn run_align_task(
     };
 
     let res = tokio::task::spawn_blocking(move || {
-        align_lyrics_onnx(&model_path, &audio_path, &raw_lyrics, &cancelled)
+        align_lyrics_onnx(&model_path, &sidecar_dir, &audio_path, &raw_lyrics, &cancelled)
     })
     .await
     .map_err(|e| format!("对齐任务异常中断: {e}"))?;
@@ -327,6 +329,7 @@ async fn run_align_task(
 
 fn align_lyrics_onnx(
     model_path: &Path,
+    sidecar_dir: &Path,
     audio_path: &Path,
     raw_lyrics: &str,
     cancelled: &AtomicBool,
@@ -369,7 +372,7 @@ fn align_lyrics_onnx(
     }
 
     let (emission, num_frames, num_labels) =
-        infer_emission(model_path, &wav, vocab.sample_rate, cancelled)?;
+        infer_emission(model_path, sidecar_dir, &wav, vocab.sample_rate, cancelled)?;
     if num_frames == 0 || num_labels == 0 {
         return Err("模型推理输出为空".to_string());
     }
@@ -538,56 +541,73 @@ fn ort_dylib_filename() -> &'static str {
     }
 }
 
-fn find_ort_dylib(model_path: &Path) -> Option<PathBuf> {
-    if let Ok(env_path) = std::env::var("ORT_DYLIB_PATH") {
-        let p = PathBuf::from(env_path.trim());
-        if p.is_file() {
-            return Some(p);
-        }
-    }
+fn ort_dylib_candidates(model_path: &Path, sidecar_dir: &Path) -> Vec<PathBuf> {
     let name = ort_dylib_filename();
     let mut candidates = Vec::new();
     if let Some(dir) = model_path.parent() {
         candidates.push(dir.join(name));
     }
     candidates.push(app_data_dir().join("models").join(name));
+    candidates.push(sidecar_dir.join("runtime").join(name));
+    candidates.push(sidecar_dir.join(name));
     if let Ok(exe) = std::env::current_exe() {
         if let Some(exe_dir) = exe.parent() {
             candidates.push(exe_dir.join(name));
         }
     }
-    candidates.into_iter().find(|p| p.is_file())
+    candidates
 }
 
-fn ort_environment(model_path: &Path) -> Result<&'static ort::environment::Environment, String> {
-    static ORT_ENV: std::sync::OnceLock<Result<ort::environment::Environment, String>> =
-        std::sync::OnceLock::new();
-    ORT_ENV
-        .get_or_init(|| {
-            let dylib = find_ort_dylib(model_path).ok_or_else(|| {
-                format!(
-                    "未找到 ONNX Runtime 动态库 {}（可设置 ORT_DYLIB_PATH 或放到 {}）",
-                    ort_dylib_filename(),
-                    app_data_dir().join("models").display()
-                )
-            })?;
-            ort::init_from(&dylib)
-                .map_err(|e| format!("加载 ONNX Runtime ({}) 失败: {e}", dylib.display()))?
-                .with_name("yoyo-music-align")
-                .build()
-                .map_err(|e| format!("初始化 ONNX Runtime 环境失败: {e}"))
-        })
-        .as_ref()
-        .map_err(Clone::clone)
+fn find_ort_dylib(model_path: &Path, sidecar_dir: &Path) -> Option<PathBuf> {
+    if let Ok(env_path) = std::env::var("ORT_DYLIB_PATH") {
+        let p = PathBuf::from(env_path.trim());
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    ort_dylib_candidates(model_path, sidecar_dir)
+        .into_iter()
+        .find(|p| p.is_file())
+}
+
+fn ort_environment(
+    model_path: &Path,
+    sidecar_dir: &Path,
+) -> Result<&'static ort::environment::Environment, String> {
+    static ORT_ENV: std::sync::OnceLock<ort::environment::Environment> = std::sync::OnceLock::new();
+    static ORT_INIT_LOCK: Mutex<()> = Mutex::new(());
+
+    if let Some(env) = ORT_ENV.get() {
+        return Ok(env);
+    }
+    let _guard = ORT_INIT_LOCK.lock().unwrap();
+    if let Some(env) = ORT_ENV.get() {
+        return Ok(env);
+    }
+
+    let dylib = find_ort_dylib(model_path, sidecar_dir).ok_or_else(|| {
+        format!(
+            "未找到 ONNX Runtime 动态库 {}（可设置 ORT_DYLIB_PATH 或放到 {}）",
+            ort_dylib_filename(),
+            app_data_dir().join("models").display()
+        )
+    })?;
+    let env = ort::init_from(&dylib)
+        .map_err(|e| format!("加载 ONNX Runtime ({}) 失败: {e}", dylib.display()))?
+        .with_name("yoyo-music-align")
+        .build()
+        .map_err(|e| format!("初始化 ONNX Runtime 环境失败: {e}"))?;
+    Ok(ORT_ENV.get_or_init(|| env))
 }
 
 fn infer_emission(
     model_path: &Path,
+    sidecar_dir: &Path,
     wav: &[f32],
     sample_rate: u32,
     cancelled: &AtomicBool,
 ) -> Result<(Vec<f32>, usize, usize), String> {
-    let env = ort_environment(model_path)?;
+    let env = ort_environment(model_path, sidecar_dir)?;
     let mut session = Session::builder(env)
         .map_err(|e| format!("初始化 ONNX Runtime 失败: {e}"))?
         .commit_from_file(model_path)
@@ -931,5 +951,13 @@ mod tests {
 
         let starts = ctc_forced_align(&em, num_frames, num_labels, &[1, 2, 3], 0).unwrap();
         assert_eq!(starts, vec![1, 3, 5]);
+    }
+
+    #[test]
+    fn ort_dylib_candidates_include_bundled_sidecar_runtime() {
+        let model = Path::new("/tmp/models/mms_fa_int8.onnx");
+        let sidecar = Path::new("/tmp/app/sidecar");
+        let cands = ort_dylib_candidates(model, sidecar);
+        assert!(cands.contains(&sidecar.join("runtime").join(ort_dylib_filename())));
     }
 }

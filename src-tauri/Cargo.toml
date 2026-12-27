@@ -1,6 +1,6 @@
 [package]
 name = "yoyo-music"
-version = "0.1.4"
+version = "0.2.0"
 description = "Standalone immersive music player powered by Folia renderer"
 authors = ["YoYO Music"]
 license = "MIT"
@@ -33,3 +33,6 @@ uuid = { version = "1", features = ["v4"] }
 ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-31"] }
 symphonia = { version = "0.5", features = ["mp3", "flac", "wav", "ogg", "vorbis", "aac", "isomp4"] }
 pinyin = { version = "0.11", default-features = false, features = ["plain"] }
+sha2 = "0.10"
+ed25519-dalek = "2"
+base64 = "0.22"

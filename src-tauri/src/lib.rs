@@ -5,6 +5,7 @@ mod lyric_proxy;
 mod navidrome;
 mod server;
 mod sidecar;
+mod updater;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -525,6 +526,43 @@ fn reveal_in_explorer(path: String) -> Result<(), String> {
     }
 }
 
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !trimmed.starts_with("https://") {
+        return Err("仅允许打开 https 外部链接".to_string());
+    }
+    let parsed = url::Url::parse(trimmed).map_err(|e| format!("无效链接: {e}"))?;
+    let safe_url = parsed.as_str();
+
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer.exe")
+            .arg(safe_url)
+            .spawn()
+            .map_err(|e| format!("打开浏览器失败: {e}"))?;
+        return Ok(());
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(safe_url)
+            .spawn()
+            .map_err(|e| format!("打开浏览器失败: {e}"))?;
+        return Ok(());
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(safe_url)
+            .spawn()
+            .map_err(|e| format!("打开浏览器失败: {e}"))?;
+        return Ok(());
+    }
+}
+
 fn resolve_resource_dirs(app: &AppHandle) -> Result<(PathBuf, PathBuf, PathBuf), String> {
     if let Ok(res_dir) = app.path().resource_dir() {
         let fe = res_dir.join("frontend");
@@ -667,6 +705,7 @@ pub fn run() {
             pick_audio_files,
             pick_lx_script,
             reveal_in_explorer,
+            open_external_url,
             is_island_supported,
             open_island,
             close_island,

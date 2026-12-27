@@ -50,6 +50,8 @@ pub struct LibraryStore {
     pub liked_ids: HashSet<String>,
     #[serde(default)]
     pub navidrome: Option<NavidromeConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_dir: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -72,6 +74,30 @@ pub struct LibraryStateView {
     pub folders: Vec<String>,
     pub tracks: Vec<TrackView>,
     pub navidrome: Option<NavidromePublicConfig>,
+    pub storage_dir: Option<String>,
+    pub default_storage_dir: String,
+}
+
+pub fn default_storage_dir() -> PathBuf {
+    dirs::audio_dir()
+        .or_else(dirs::download_dir)
+        .map(|d| d.join("YoYO Music"))
+        .unwrap_or_else(|| app_data_dir().join("downloads"))
+}
+
+pub fn probe_audio_duration(path: &Path) -> Option<f64> {
+    let tagged = Probe::open(path)
+        .ok()?
+        .guess_file_type()
+        .ok()?
+        .read()
+        .ok()?;
+    let dur = tagged.properties().duration().as_secs_f64();
+    if dur > 0.0 {
+        Some(dur)
+    } else {
+        None
+    }
 }
 
 pub fn app_data_dir() -> PathBuf {
@@ -431,6 +457,8 @@ impl LibraryStore {
             folders: self.folders.clone(),
             tracks,
             navidrome,
+            storage_dir: self.storage_dir.clone(),
+            default_storage_dir: default_storage_dir().to_string_lossy().to_string(),
         }
     }
 

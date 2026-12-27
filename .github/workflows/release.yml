@@ -4,6 +4,8 @@ on:
   push:
     tags:
       - 'v*'
+  release:
+    types: [edited]
   workflow_dispatch:
 
 permissions:
@@ -11,6 +13,7 @@ permissions:
 
 jobs:
   build:
+    if: github.event_name != 'release'
     strategy:
       fail-fast: false
       matrix:
@@ -54,19 +57,48 @@ jobs:
         working-directory: sidecar
         run: npm ci
 
-      - name: Stage bundled Node.js runtime (Windows)
+      - name: Stage bundled Node.js and ONNX Runtime (Windows)
         if: matrix.os == 'windows-latest'
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path "sidecar/runtime" | Out-Null
           Copy-Item (Get-Command node).Source "sidecar/runtime/node.exe" -Force
+          $ortVer = "1.31.1"
+          $ortZip = "onnxruntime-win-x64-$ortVer.zip"
+          $ortSha = "5869e26bb25314375f2d5ef1877e3ea06b1543d6c710e6e4a1ec2f7177ab4b2c"
+          Invoke-WebRequest -Uri "https://github.com/microsoft/onnxruntime/releases/download/v$ortVer/$ortZip" -OutFile $ortZip
+          $actual = (Get-FileHash $ortZip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $ortSha) { throw "ONNX Runtime SHA256 mismatch: $actual" }
+          Expand-Archive -Path $ortZip -DestinationPath "ort-extract" -Force
+          Copy-Item "ort-extract/onnxruntime-win-x64-$ortVer/lib/onnxruntime.dll" "sidecar/runtime/onnxruntime.dll" -Force
+          Remove-Item -Recurse -Force $ortZip, "ort-extract"
 
-      - name: Stage bundled Node.js runtime (Unix)
+      - name: Stage bundled Node.js and ONNX Runtime (Unix)
         if: matrix.os != 'windows-latest'
         run: |
           mkdir -p sidecar/runtime
           cp "$(command -v node)" sidecar/runtime/node
           chmod +x sidecar/runtime/node
+          ORT_VER="1.31.1"
+          if [ "${{ matrix.os }}" = "macos-latest" ]; then
+            ORT_TGZ="onnxruntime-osx-arm64-${ORT_VER}.tgz"
+            ORT_SHA="2e1344a1926ee50eb25b38153cb6992c3567515aef0e677a1a520a1798896d6f"
+            ORT_LIB="libonnxruntime.dylib"
+          else
+            ORT_TGZ="onnxruntime-linux-x64-${ORT_VER}.tgz"
+            ORT_SHA="c849e36a1ef3e22d4ff217b9d1ce4a3cf5b9467b975610913ae959ad5b16bdc9"
+            ORT_LIB="libonnxruntime.so"
+          fi
+          curl -fsSL -o "$ORT_TGZ" "https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VER}/${ORT_TGZ}"
+          if command -v sha256sum >/dev/null 2>&1; then
+            echo "${ORT_SHA}  ${ORT_TGZ}" | sha256sum -c -
+          else
+            echo "${ORT_SHA}  ${ORT_TGZ}" | shasum -a 256 -c -
+          fi
+          mkdir -p ort-extract
+          tar -xzf "$ORT_TGZ" -C ort-extract
+          cp -L "ort-extract/${ORT_TGZ%.tgz}/lib/${ORT_LIB}" "sidecar/runtime/${ORT_LIB}"
+          rm -rf "$ORT_TGZ" ort-extract
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -75,6 +107,19 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
+
+      - name: Derive update signing public key
+        shell: bash
+        env:
+          YOYO_UPDATE_SIGNING_KEY: ${{ secrets.YOYO_UPDATE_SIGNING_KEY }}
+        run: |
+          if [ -n "$YOYO_UPDATE_SIGNING_KEY" ]; then
+            PUBKEY=$(node scripts/build-update-manifest.mjs --derive-public-key)
+            echo "YOYO_UPDATE_PUBLIC_KEY=$PUBKEY" >> "$GITHUB_ENV"
+            echo "Embedded Ed25519 update public key into build."
+          else
+            echo "::warning::YOYO_UPDATE_SIGNING_KEY secret is not configured; auto-update signature verification will be disabled in this build."
+          fi
 
       - name: Build and release YoYO Music
         uses: tauri-apps/tauri-action@v0
@@ -115,3 +160,63 @@ jobs:
         with:
           tag_name: ${{ env.RELEASE_TAG }}
           files: ${{ env.PORTABLE_ZIP }}
+
+  publish-manifest:
+    needs: [build]
+    if: always() && (github.event_name == 'release' || needs.build.result == 'success')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Resolve release tag
+        id: tag
+        run: |
+          if [ "${{ github.event_name }}" = "release" ]; then
+            TAG="${{ github.event.release.tag_name }}"
+          elif [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            TAG="${{ github.ref_name }}"
+          else
+            TAG=""
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Generate and sign latest.json
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          RELEASE_TAG: ${{ steps.tag.outputs.tag }}
+          YOYO_UPDATE_SIGNING_KEY: ${{ secrets.YOYO_UPDATE_SIGNING_KEY }}
+          OUT_DIR: update-manifest-out
+        run: node scripts/build-update-manifest.mjs
+
+      - name: Upload manifest to GitHub Release
+        if: steps.tag.outputs.tag != ''
+        uses: softprops/action-gh-release@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tag_name: ${{ steps.tag.outputs.tag }}
+          files: update-manifest-out/latest.json*
+
+      - name: Publish manifest to update-manifest branch (for jsDelivr China CDN)
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout --orphan update-manifest
+          git rm -rf . >/dev/null 2>&1 || true
+          cp update-manifest-out/latest.json ./latest.json
+          if [ -f update-manifest-out/latest.json.sig ]; then
+            cp update-manifest-out/latest.json.sig ./latest.json.sig
+          fi
+          git add latest.json
+          if [ -f latest.json.sig ]; then
+            git add latest.json.sig
+          fi
+          git commit -m "chore(release): update manifest for ${{ steps.tag.outputs.tag || 'latest' }}"
+          git push -f origin update-manifest

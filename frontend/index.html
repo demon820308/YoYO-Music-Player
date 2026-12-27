@@ -110,14 +110,6 @@
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6"/></svg>
             </button>
           </div>
-          <div class="lx-cfg-row">
-            <span class="lx-cfg-label">目录</span>
-            <div class="lx-dir-pill">
-              <span id="lx-download-dir" class="lx-dir-text" title="默认下载目录">下载目录：默认</span>
-              <button id="btn-lx-dir" class="lx-mini-link" type="button">更改</button>
-              <button id="btn-lx-dir-reset" class="lx-mini-link muted" type="button" hidden>重置</button>
-            </div>
-          </div>
         </div>
       </div>
       <div id="online-playlists" class="folder-chips" style="padding: 0;"></div>
@@ -125,10 +117,37 @@
 
     <div id="local-toolbar" class="drawer-toolbar">
       <input id="search-input" class="search-input" type="search" placeholder="搜索歌曲、歌手或专辑…" />
-      <div class="action-row">
-        <button id="btn-add-folder" class="pill-btn primary" type="button">+ 文件夹</button>
-        <button id="btn-add-files" class="pill-btn" type="button">+ 文件</button>
-        <button id="btn-rescan" class="pill-btn" type="button">重新扫描</button>
+      <div class="folder-picker-row">
+        <div id="folder-dropdown" class="folder-dropdown">
+          <button id="btn-folder-picker" class="folder-picker-btn" type="button" aria-haspopup="listbox" aria-expanded="false">
+            <span class="folder-picker-left">
+              <svg class="folder-picker-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
+              </svg>
+              <span id="folder-picker-label" class="folder-picker-label">全部文件夹</span>
+            </span>
+            <span class="folder-picker-caret" aria-hidden="true">▾</span>
+          </button>
+          <div id="folder-dropdown-menu" class="folder-dropdown-menu" role="listbox" hidden>
+            <div id="folder-menu-list" class="folder-menu-list"></div>
+            <div class="folder-menu-actions">
+              <button id="btn-add-folder" class="pill-btn primary" type="button">+ 文件夹</button>
+              <button id="btn-add-files" class="pill-btn" type="button">+ 文件</button>
+            </div>
+          </div>
+        </div>
+        <button id="btn-rescan" class="pill-btn folder-rescan-btn" type="button" title="重新扫描曲库">扫描</button>
+      </div>
+    </div>
+
+    <div id="liked-toolbar" class="drawer-toolbar" hidden>
+      <input id="liked-search-input" class="search-input" type="search" placeholder="搜索收藏的歌曲、歌手…" />
+      <div class="liked-bar">
+        <div id="liked-source-filters" class="liked-source-filters"></div>
+        <div class="liked-actions">
+          <button id="btn-liked-play" class="pill-btn primary" type="button" title="播放当前收藏列表">▶ 播放</button>
+          <button id="btn-liked-storage" class="pill-btn" type="button" title="设置下载与收藏保存目录">目录</button>
+        </div>
       </div>
     </div>
 
@@ -149,8 +168,6 @@
       </div>
       <div id="nav-status" class="nav-status"></div>
     </section>
-
-    <div id="folder-chips" class="folder-chips"></div>
 
     <div id="track-list" class="track-list"></div>
 
@@ -252,6 +269,73 @@
         <div id="lx-discover-list" class="lx-discover-list">
           <div class="lx-discover-empty">点击「批量获取链接」从来源仓库拉取音源列表</div>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="storage-modal" class="qr-modal" hidden>
+    <div class="qr-card storage-modal-card">
+      <div class="qr-header">
+        <span id="storage-modal-title">选择音乐保存目录</span>
+        <button id="btn-storage-close" class="icon-btn" type="button" title="关闭">✕</button>
+      </div>
+      <p id="storage-modal-desc" class="storage-modal-desc">
+        用于保存在线下载与收藏的歌曲，系统会在该目录下自动建立 <code>我的收藏</code>、<code>洛雪下载</code>、<code>在线下载</code> 子目录，并自动加入本地曲库。
+      </p>
+      <div class="storage-path-box">
+        <span id="storage-path-text" class="storage-path-text">默认目录</span>
+        <button id="btn-storage-pick" class="pill-btn" type="button">更改目录</button>
+      </div>
+      <div class="storage-modal-actions">
+        <button id="btn-storage-skip" class="pill-btn" type="button">稍后设置</button>
+        <button id="btn-storage-goto-settings" class="pill-btn primary" type="button" hidden>前往设置</button>
+        <button id="btn-storage-confirm" class="pill-btn primary" type="button">确认使用</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="preview-confirm-modal" class="qr-modal" hidden>
+    <div class="qr-card storage-modal-card">
+      <div class="qr-header">
+        <span id="preview-modal-title">检测到试听版</span>
+        <button id="btn-preview-close" class="icon-btn" type="button" title="取消">✕</button>
+      </div>
+      <p id="preview-modal-desc" class="storage-modal-desc"></p>
+      <div id="preview-modal-actions" class="storage-modal-actions"></div>
+    </div>
+  </div>
+
+  <div id="update-modal" class="qr-modal" hidden>
+    <div class="qr-card update-modal-card">
+      <div class="qr-header">
+        <div class="update-title-row">
+          <span id="update-modal-title">发现新版本</span>
+          <span id="update-version-badge" class="update-version-badge"></span>
+        </div>
+        <button id="btn-update-close" class="icon-btn" type="button" title="关闭">✕</button>
+      </div>
+      <div id="update-meta" class="update-meta"></div>
+      <div id="update-notes" class="update-notes-box"></div>
+      <div id="update-progress-wrap" class="update-progress-wrap" hidden>
+        <div class="update-progress-top">
+          <span id="update-progress-stage">准备下载...</span>
+          <span id="update-progress-pct">0%</span>
+        </div>
+        <div class="update-progress-bar">
+          <div id="update-progress-fill" class="update-progress-fill" style="width: 0%"></div>
+        </div>
+        <div class="update-progress-meta">
+          <span id="update-progress-bytes">0 MB / --</span>
+          <span id="update-progress-speed"></span>
+        </div>
+      </div>
+      <p id="update-error-text" class="update-error-text" hidden></p>
+      <div class="storage-modal-actions">
+        <button id="btn-update-ignore" class="pill-btn" type="button">忽略此版本</button>
+        <button id="btn-update-browser" class="pill-btn" type="button">浏览器下载</button>
+        <button id="btn-update-cancel" class="pill-btn" type="button" hidden>取消下载</button>
+        <button id="btn-update-later" class="pill-btn" type="button">暂不更新</button>
+        <button id="btn-update-start" class="pill-btn primary" type="button">立即下载并安装</button>
       </div>
     </div>
   </div>
