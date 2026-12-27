@@ -181,7 +181,11 @@ jobs:
 
   publish-manifest:
     needs: [build]
-    if: always() && (github.event_name == 'release' || needs.build.result == 'success')
+    if: >-
+      always() && (
+        (github.event_name == 'release' && startsWith(github.event.release.tag_name, 'v') && !github.event.release.draft && !github.event.release.prerelease) ||
+        (github.event_name != 'release' && needs.build.result == 'success')
+      )
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -238,3 +242,5 @@ jobs:
           fi
           git commit -m "chore(release): update manifest for ${{ steps.tag.outputs.tag || 'latest' }}"
           git push -f origin update-manifest
+          curl -fsSL "https://purge.jsdelivr.net/gh/${GITHUB_REPOSITORY}@update-manifest/latest.json" || true
+          curl -fsSL "https://purge.jsdelivr.net/gh/${GITHUB_REPOSITORY}@update-manifest/latest.json.sig" || true

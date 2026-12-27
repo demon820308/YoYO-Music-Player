@@ -19,6 +19,10 @@ export function derivePublicKeyBase64(rawPrivateBase64) {
   return pubDer.subarray(pubDer.length - 32).toString("base64");
 }
 
+export function isSemverVersion(raw) {
+  return /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(String(raw || "").trim());
+}
+
 function classifyAsset(name) {
   const lower = name.toLowerCase();
   if (lower.endsWith("-setup.exe") || lower.endsWith("_x64-setup.exe")) return "windows-x64-nsis";
@@ -90,7 +94,9 @@ async function main() {
   const release = await fetchJson(releaseUrl, token);
 
   const version = String(release.tag_name || "").replace(/^v/i, "").trim();
-  if (!version) throw new Error("Release tag_name is empty");
+  if (!isSemverVersion(version)) {
+    throw new Error(`Refusing to build update manifest for non-semver tag: ${release.tag_name}`);
+  }
 
   const assets = {};
   for (const item of release.assets || []) {
@@ -103,6 +109,9 @@ async function main() {
       sha256,
       url: item.browser_download_url,
     };
+  }
+  if (Object.keys(assets).length === 0) {
+    throw new Error(`Refusing to build update manifest for ${release.tag_name}: no installable assets found`);
   }
 
   const manifest = {
