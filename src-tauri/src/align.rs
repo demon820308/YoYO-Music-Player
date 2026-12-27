@@ -106,6 +106,7 @@ impl AlignManager {
         store: Arc<Mutex<LibraryStore>>,
         http: reqwest::Client,
         listen_port: u16,
+        audio_quality: Option<String>,
     ) -> Result<AlignJobState, String> {
         if raw_lyrics.trim().is_empty() {
             return Err("empty".to_string());
@@ -174,6 +175,7 @@ impl AlignManager {
                 raw_lyrics,
                 http,
                 listen_port,
+                audio_quality,
             )
             .await;
 
@@ -432,6 +434,7 @@ async fn run_align_task(
     raw_lyrics: String,
     http: reqwest::Client,
     listen_port: u16,
+    audio_quality: Option<String>,
 ) -> Result<String, String> {
     let mut temp_guard = TempAudioGuard(None);
     let audio_path = if let Some(fp) = track.file_path.as_deref() {
@@ -447,7 +450,12 @@ async fn run_align_task(
         }
         let encoded_id: String =
             url::form_urlencoded::byte_serialize(track.id.as_bytes()).collect();
-        let url = format!("http://127.0.0.1:{listen_port}/api/library/tracks/{encoded_id}/audio");
+        let mut url =
+            format!("http://127.0.0.1:{listen_port}/api/library/tracks/{encoded_id}/audio");
+        if let Some(q) = audio_quality.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let eq: String = url::form_urlencoded::byte_serialize(q.as_bytes()).collect();
+            url.push_str(&format!("?quality={eq}"));
+        }
         let resp = http
             .get(&url)
             .send()
@@ -1033,7 +1041,7 @@ fn parse_input_lines(raw_lyrics: &str) -> (Vec<String>, Vec<String>) {
         }
         let (stamps, body) = split_lrc_prefixes(ln);
         let text = strip_inline_word_times(body).trim().to_string();
-        if text.is_empty() {
+        if text.is_empty() || is_json_meta_line(&text) {
             continue;
         }
         if !stamps.is_empty() {
@@ -1053,6 +1061,12 @@ fn parse_input_lines(raw_lyrics: &str) -> (Vec<String>, Vec<String>) {
     merged.extend(plain);
     merged.sort_by_key(|x| x.0);
     (meta_lines, merged.into_iter().map(|x| x.1).collect())
+}
+
+fn is_json_meta_line(text: &str) -> bool {
+    text.starts_with('{')
+        && text.ends_with('}')
+        && serde_json::from_str::<serde_json::Value>(text).is_ok()
 }
 
 fn fmt_lrc_time(sec: f64) -> String {
@@ -1094,9 +1108,18 @@ mod tests {
                 Arc::new(Mutex::new(LibraryStore::default())),
                 reqwest::Client::new(),
                 0,
+                None,
             )
             .unwrap_err();
         assert_eq!(err, "empty");
+    }
+
+    #[test]
+    fn parse_input_lines_skips_netease_json_meta() {
+        let raw = "[ti:Test]\n[00:00.00]{\"t\":0,\"c\":[{\"tx\":\"作词: 张三\"}]}\n[00:05.00]第一句歌词\n";
+        let (meta, lines) = parse_input_lines(raw);
+        assert_eq!(meta, vec!["[ti:Test]"]);
+        assert_eq!(lines, vec!["第一句歌词"]);
     }
 
     #[test]

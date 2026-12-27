@@ -710,6 +710,18 @@ function replaceTrackInQueue(oldId, newTrack) {
     }
     state.queue = next;
   }
+  if (state.lyricsCache[oldId] && !state.lyricsCache[newTrack.id]) {
+    state.lyricsCache[newTrack.id] = state.lyricsCache[oldId];
+  }
+  if (state.tlyricsCache[oldId] && !state.tlyricsCache[newTrack.id]) {
+    state.tlyricsCache[newTrack.id] = state.tlyricsCache[oldId];
+  }
+  if (state.rlyricsCache[oldId] && !state.rlyricsCache[newTrack.id]) {
+    state.rlyricsCache[newTrack.id] = state.rlyricsCache[oldId];
+  }
+  if (state.fiaCache[oldId] && !state.fiaCache[newTrack.id]) {
+    state.fiaCache[newTrack.id] = state.fiaCache[oldId];
+  }
   if (state.selectedTrackId === oldId) {
     // 正在播放的在线曲目已落盘为本地曲目：无缝升级状态而不打断当前音频流
     state.selectedTrackId = newTrack.id;
@@ -1343,10 +1355,12 @@ function installBridge() {
       }
       const text = (state.lyricsCache[id] || "").trim();
       if (!text) return { ok: false, error: "empty" };
+      const cur = currentTrack();
+      const quality = cur?.source === "lxmusic" ? (state.lxQuality || "") : "";
       try {
         const res = await apiJson(`/api/library/tracks/${encodeURIComponent(id)}/lyrics/align`, {
           method: "POST",
-          body: JSON.stringify({ lyrics: text }),
+          body: JSON.stringify({ lyrics: text, quality }),
         });
         state.alignJob = res.align_job || { active: true, track_id: id, device_mode: "auto", stage: "aligning", error: "" };
         notifySubscribers();
@@ -1382,7 +1396,20 @@ function startAlignPolling() {
       const doneId = aj.track_id || state.alignJob?.track_id || "";
       if (aj.stage === "done" && doneId) {
         delete state.lyricsCache[doneId];
+        delete state.tlyricsCache[doneId];
+        delete state.rlyricsCache[doneId];
         delete state.fiaCache[doneId];
+        try {
+          localStorage.removeItem("yoyo_folia_lyric_offset_ms");
+          const rawMap = localStorage.getItem("yoyo_folia_lyric_offset_by_track_v1");
+          if (rawMap) {
+            const map = JSON.parse(rawMap);
+            if (map && typeof map === "object" && doneId in map) {
+              delete map[doneId];
+              localStorage.setItem("yoyo_folia_lyric_offset_by_track_v1", JSON.stringify(map));
+            }
+          }
+        } catch {}
         const t = state.tracks.find((x) => x.id === doneId);
         if (t) t.has_lyrics = true;
         if (state.selectedTrackId === doneId) {

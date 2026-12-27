@@ -38,8 +38,8 @@ fn referer_for_url(url: &str) -> Option<&'static str> {
 }
 
 use crate::library::{
-    app_data_dir, default_storage_dir, load_store, probe_audio_duration, read_local_cover,
-    read_local_lyrics, read_remote_cover, read_remote_lyrics, save_local_lyrics,
+    app_data_dir, default_storage_dir, has_sidecar_lyrics, load_store, probe_audio_duration,
+    read_local_cover, read_local_lyrics, read_remote_cover, read_remote_lyrics, save_local_lyrics,
     save_remote_cover, save_remote_lyrics, save_store, scan_folder, scan_single_file,
     LibraryStore, TrackRecord,
 };
@@ -1644,6 +1644,14 @@ async fn download_track_audio(
             return;
         }
 
+        // 落盘时把在线阶段缓存/对齐过的歌词一并迁移为同目录侧车文件，避免重新打开后丢失对齐结果
+        if !has_sidecar_lyrics(&dest) {
+            let (cached_lrc, cached_fia) = read_remote_lyrics(&track.id);
+            if !cached_lrc.trim().is_empty() || !cached_fia.trim().is_empty() {
+                let _ = save_local_lyrics(&dest, &cached_lrc, &cached_fia);
+            }
+        }
+
         let dl_dir_clean = strip_verbatim_prefix(fs::canonicalize(&dl_dir).unwrap_or_else(|_| dl_dir.clone()))
             .to_string_lossy()
             .to_string();
@@ -2279,7 +2287,7 @@ async fn get_track_lyrics(
         let (mut lrc, fia) = read_remote_lyrics(&track.id);
         let mut tlyric = String::new();
         let mut rlyric = String::new();
-        if lrc.is_empty() || matches!(track.source.as_str(), "netease" | "qq") {
+        if lrc.is_empty() {
             let meta = track.meta.clone().unwrap_or_else(|| json!({}));
             let qs = match track.source.as_str() {
                 "bodian" => format!(
@@ -2342,6 +2350,7 @@ async fn get_track_lyrics(
         }
         return (
             StatusCode::OK,
+            [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
             Json(json!({ "lyrics": lrc, "tlyric": tlyric, "rlyric": rlyric, "fia": fia })),
         )
             .into_response();
@@ -2361,6 +2370,7 @@ async fn get_track_lyrics(
         }
         return (
             StatusCode::OK,
+            [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
             Json(json!({ "lyrics": lrc, "fia": fia })),
         )
             .into_response();
@@ -2377,11 +2387,17 @@ async fn get_track_lyrics(
         }
         return (
             StatusCode::OK,
+            [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
             Json(json!({ "lyrics": lyrics, "fia": fia })),
         )
             .into_response();
     }
-    (StatusCode::OK, Json(json!({ "lyrics": "", "fia": "" }))).into_response()
+    (
+        StatusCode::OK,
+        [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+        Json(json!({ "lyrics": "", "fia": "" })),
+    )
+        .into_response()
 }
 
 #[derive(Deserialize)]
@@ -2435,6 +2451,8 @@ async fn save_track_lyrics(
 struct AlignLyricsReq {
     #[serde(default)]
     lyrics: String,
+    #[serde(default)]
+    quality: String,
 }
 
 async fn align_track_lyrics(
@@ -2450,7 +2468,13 @@ async fn align_track_lyrics(
         )
             .into_response();
     };
-    let mut raw_lyrics = body.map(|b| b.0.lyrics).unwrap_or_default();
+    let req = body.map(|b| b.0);
+    let mut raw_lyrics = req.as_ref().map(|r| r.lyrics.clone()).unwrap_or_default();
+    let audio_quality = req
+        .and_then(|r| {
+            let q = r.quality.trim().to_string();
+            if q.is_empty() { None } else { Some(q) }
+        });
     if raw_lyrics.trim().is_empty() {
         raw_lyrics = if track.source == "local" {
             track
@@ -2472,6 +2496,7 @@ async fn align_track_lyrics(
         state.store.clone(),
         state.http_local.clone(),
         state.listen_port.load(Ordering::Relaxed),
+        audio_quality,
     ) {
         Ok(job) => (StatusCode::OK, Json(json!({ "ok": true, "align_job": job }))).into_response(),
         Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))).into_response(),

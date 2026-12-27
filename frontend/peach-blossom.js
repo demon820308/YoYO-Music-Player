@@ -447,12 +447,23 @@ export function createPeachBlossomVisualizer(getSnapshot) {
     const w = Math.max(320, win.innerWidth || 1280);
     const h = Math.max(240, win.innerHeight || 720);
     const nextDpr = Math.min(2, win.devicePixelRatio || 1);
-    if (w === width && h === height && nextDpr === dpr) return;
+    const targetW = Math.round(w * nextDpr);
+    const targetH = Math.round(h * nextDpr);
+    if (
+      w === width &&
+      h === height &&
+      nextDpr === dpr &&
+      canvas.width === targetW &&
+      canvas.height === targetH
+    ) {
+      if (!petals.length) initParticles();
+      return;
+    }
     width = w;
     height = h;
     dpr = nextDpr;
-    canvas.width = Math.round(width * dpr);
-    canvas.height = Math.round(height * dpr);
+    canvas.width = targetW;
+    canvas.height = targetH;
     canvas.style.width = `${width}px`;
     canvas.style.height = `${height}px`;
     if (!petals.length) initParticles();
@@ -1085,6 +1096,9 @@ export function createPeachBlossomVisualizer(getSnapshot) {
     targetDaylight = detectDaylightMode(doc) ? 1 : 0;
     daylightMix = targetDaylight;
     daylightProbeTimer = 0;
+    width = 0;
+    height = 0;
+    dpr = 1;
     lastTs = 0;
     prevLineIdx = -1;
     prevTrackId = "";
@@ -1092,6 +1106,7 @@ export function createPeachBlossomVisualizer(getSnapshot) {
     lineFlash = 0;
     burstPetals = [];
     petals = [];
+    bokehMotes = [];
 
     resize();
     win.addEventListener("resize", resize);
