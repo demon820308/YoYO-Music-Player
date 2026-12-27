@@ -600,6 +600,10 @@
 
     if (listen) {
       void listen("island-state", (event) => applyState(event?.payload)).catch(() => {});
+      void listen("island-dock", (event) => {
+        ui.snappingUntil = Date.now() + 350;
+        applyDock(event?.payload);
+      }).catch(() => {});
       void listen("island-hover", (event) => {
         const next = Boolean(event?.payload);
         if (ui.hovered === next) return;

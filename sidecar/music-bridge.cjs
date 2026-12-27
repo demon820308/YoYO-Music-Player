@@ -10,6 +10,14 @@ const net = require('net');
 const { URL } = require('url');
 const { createLxManager } = require('./lxmusic.cjs');
 
+// Keep third-party LX scripts from crashing the shared bridge process on async errors.
+process.on('uncaughtException', (err) => {
+  console.error('[yoyo-music-bridge] uncaughtException:', err && err.stack ? err.stack : err);
+});
+process.on('unhandledRejection', (reason) => {
+  console.error('[yoyo-music-bridge] unhandledRejection:', reason && reason.stack ? reason.stack : reason);
+});
+
 function parseArgs(argv) {
   const out = { port: 0, dataDir: path.join(__dirname, '..', 'data'), modulesDir: '' };
   for (let i = 0; i < argv.length; i++) {
@@ -558,6 +566,7 @@ async function handleKugou(subpath, method, query, body) {
 // 3. QQ Music Adapter (lazy embedded server)
 // ============================================================================
 const QQ_STATE_FILE = path.join(SESSIONS_DIR, 'qq-state.json');
+const QQ_DEVICE_FILE = path.join(SESSIONS_DIR, 'qq-device.json');
 let qqAvailable = Boolean(resolvePkgPath('@yakult-green-tea/qq-music-api'));
 let qqPort = 0;
 let qqStartPromise = null;
@@ -571,14 +580,17 @@ async function ensureQqServer() {
     const port = await findFreePort();
     const prevPort = process.env.PORT;
     const prevState = process.env.QQ_API_STATE_FILE;
+    const prevAuthState = process.env.QQ_AUTH_STATE_PATH;
     process.env.PORT = String(port);
     process.env.QQ_API_STATE_FILE = QQ_STATE_FILE;
+    process.env.QQ_AUTH_STATE_PATH = QQ_DEVICE_FILE;
     let mod;
     try {
       mod = require(resolved);
     } finally {
       if (prevPort === undefined) delete process.env.PORT; else process.env.PORT = prevPort;
       if (prevState === undefined) delete process.env.QQ_API_STATE_FILE; else process.env.QQ_API_STATE_FILE = prevState;
+      if (prevAuthState === undefined) delete process.env.QQ_AUTH_STATE_PATH; else process.env.QQ_AUTH_STATE_PATH = prevAuthState;
     }
     const server = mod?.server || mod?.default?.server;
     if (server && !server.listening) {
@@ -785,9 +797,11 @@ async function handleQq(subpath, method, query, body) {
       });
       const b64 = resp.json?.lyric;
       const lyrics = typeof b64 === 'string' && b64 ? Buffer.from(b64, 'base64').toString('utf8') : '';
-      return { lyrics };
+      const transB64 = resp.json?.trans;
+      const tlyric = typeof transB64 === 'string' && transB64 ? Buffer.from(transB64, 'base64').toString('utf8') : '';
+      return { lyrics, tlyric };
     } catch {
-      return { lyrics: '' };
+      return { lyrics: '', tlyric: '' };
     }
   }
   throw new Error('Unknown QQ route');
@@ -945,9 +959,13 @@ async function handleNetease(subpath, method, query, body) {
     if (!id) return { lyrics: '' };
     try {
       const res = await callNetease('lyric', { id });
-      return { lyrics: String(res?.body?.lrc?.lyric || '') };
+      return {
+        lyrics: String(res?.body?.lrc?.lyric || ''),
+        tlyric: String(res?.body?.tlyric?.lyric || ''),
+        rlyric: String(res?.body?.romalrc?.lyric || ''),
+      };
     } catch {
-      return { lyrics: '' };
+      return { lyrics: '', tlyric: '', rlyric: '' };
     }
   }
   throw new Error('Unknown NetEase route');

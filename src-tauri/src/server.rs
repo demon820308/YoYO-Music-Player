@@ -1,6 +1,7 @@
 use axum::body::Body;
-use axum::extract::{Path as AxumPath, Query, State};
+use axum::extract::{Path as AxumPath, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -13,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 use tokio_util::io::ReaderStream;
@@ -43,7 +44,7 @@ use crate::library::{
 };
 use crate::align::AlignManager;
 use crate::navidrome::{self, NavidromeConfig};
-use crate::sidecar::{path_eq, strip_verbatim_prefix};
+use crate::sidecar::{path_eq, start_sidecar, strip_verbatim_prefix, SidecarHandle};
 use crate::{ai_theme, lyric_proxy};
 
 #[derive(Clone)]
@@ -56,10 +57,12 @@ pub struct ServerState {
     pub online_audio_cache: Arc<Mutex<HashMap<String, (String, Instant)>>>,
     pub cover_miss_cache: Arc<Mutex<HashMap<String, Instant>>>,
     pub cover_search_sem: Arc<Semaphore>,
-    pub sidecar_port: u16,
+    pub sidecar: Arc<Mutex<Option<SidecarHandle>>>,
+    pub sidecar_restart_lock: Arc<tokio::sync::Mutex<()>>,
     pub listen_port: Arc<AtomicU16>,
     pub align_manager: AlignManager,
     pub http: reqwest::Client,
+    pub http_local: reqwest::Client,
     pub http_insecure: reqwest::Client,
 }
 
@@ -69,7 +72,7 @@ pub async fn start_server(
     sidecar_dir: PathBuf,
     store: Arc<Mutex<LibraryStore>>,
     align_manager: AlignManager,
-    sidecar_port: u16,
+    sidecar: Arc<Mutex<Option<SidecarHandle>>>,
 ) -> Result<u16, String> {
     let listen_port = Arc::new(AtomicU16::new(0));
     let state = ServerState {
@@ -81,14 +84,24 @@ pub async fn start_server(
         online_audio_cache: Arc::new(Mutex::new(HashMap::new())),
         cover_miss_cache: Arc::new(Mutex::new(HashMap::new())),
         cover_search_sem: Arc::new(Semaphore::new(3)),
-        sidecar_port,
+        sidecar,
+        sidecar_restart_lock: Arc::new(tokio::sync::Mutex::new(())),
         listen_port: listen_port.clone(),
         align_manager,
         http: reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(12))
+            .read_timeout(Duration::from_secs(30))
             .build()
             .map_err(|e| format!("初始化 HTTP 客户端失败: {e}"))?,
+        http_local: reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(5))
+            .build()
+            .map_err(|e| format!("初始化本地服务客户端失败: {e}"))?,
         http_insecure: reqwest::Client::builder()
             .danger_accept_invalid_certs(true)
+            .connect_timeout(Duration::from_secs(12))
+            .read_timeout(Duration::from_secs(30))
             .build()
             .map_err(|e| format!("初始化音频代理客户端失败: {e}"))?,
     };
@@ -168,6 +181,10 @@ pub async fn start_server(
             "/api/online/lxmusic/scripts/remove",
             post(lx_remove_script),
         )
+        .layer(middleware::from_fn_with_state(
+            listen_port.clone(),
+            local_origin_guard,
+        ))
         .with_state(state);
 
     // Fixed port keeps WebView2 origin stable so localStorage/IndexedDB persist across launches.
@@ -189,6 +206,58 @@ pub async fn start_server(
     });
 
     Ok(port)
+}
+
+fn is_allowed_local_host(host: &str) -> bool {
+    let h = host.trim();
+    if h.eq_ignore_ascii_case("127.0.0.1") || h.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    if let Some((name, port)) = h.rsplit_once(':') {
+        return (name.eq_ignore_ascii_case("127.0.0.1") || name.eq_ignore_ascii_case("localhost"))
+            && port.chars().all(|c| c.is_ascii_digit());
+    }
+    false
+}
+
+fn is_allowed_origin(origin: &str, listen_port: u16) -> bool {
+    let o = origin.trim();
+    if o.is_empty() || o == "null" {
+        return false;
+    }
+    if o.eq_ignore_ascii_case("tauri://localhost")
+        || o.eq_ignore_ascii_case("http://tauri.localhost")
+        || o.eq_ignore_ascii_case("https://tauri.localhost")
+    {
+        return true;
+    }
+    let Ok(u) = url::Url::parse(o) else {
+        return false;
+    };
+    if u.scheme() != "http" {
+        return false;
+    }
+    let host_ok = matches!(u.host_str(), Some("127.0.0.1") | Some("localhost"));
+    host_ok && (listen_port == 0 || u.port() == Some(listen_port))
+}
+
+async fn local_origin_guard(
+    State(listen_port): State<Arc<AtomicU16>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if let Some(host) = req.headers().get(header::HOST).and_then(|v| v.to_str().ok()) {
+        if !is_allowed_local_host(host) {
+            return (StatusCode::FORBIDDEN, "Forbidden host").into_response();
+        }
+    }
+    if let Some(origin) = req.headers().get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+        let port = listen_port.load(Ordering::Relaxed);
+        if !is_allowed_origin(origin, port) {
+            return (StatusCode::FORBIDDEN, "Forbidden origin").into_response();
+        }
+    }
+    next.run(req).await
 }
 
 pub fn init_store() -> Arc<Mutex<LibraryStore>> {
@@ -661,28 +730,112 @@ fn register_online_tracks(state: &ServerState, data: &Value) {
     }
 }
 
+async fn ensure_sidecar_port(state: &ServerState, force_restart: bool) -> Result<u16, String> {
+    if !force_restart {
+        if let Ok(guard) = state.sidecar.lock() {
+            if let Some(handle) = guard.as_ref() {
+                if handle.is_alive() && handle.port > 0 {
+                    return Ok(handle.port);
+                }
+            }
+        }
+    }
+
+    let _restart_guard = state.sidecar_restart_lock.lock().await;
+    if !force_restart {
+        if let Ok(guard) = state.sidecar.lock() {
+            if let Some(handle) = guard.as_ref() {
+                if handle.is_alive() && handle.port > 0 {
+                    return Ok(handle.port);
+                }
+            }
+        }
+    }
+
+    let script = state.sidecar_dir.join("music-bridge.cjs");
+    let new_handle = start_sidecar(script, app_data_dir()).ok_or_else(|| {
+        "在线音乐服务未启动（未找到 Node.js 运行时，请重新安装应用或安装 Node.js）".to_string()
+    })?;
+    let port = new_handle.port;
+    {
+        let mut guard = state.sidecar.lock().unwrap();
+        if let Some(old) = guard.take() {
+            old.stop();
+        }
+        *guard = Some(new_handle);
+    }
+
+    let health_url = format!("http://127.0.0.1:{port}/health");
+    for _ in 0..30 {
+        if state
+            .http_local
+            .get(&health_url)
+            .timeout(Duration::from_millis(400))
+            .send()
+            .await
+            .is_ok()
+        {
+            return Ok(port);
+        }
+        let alive = state
+            .sidecar
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|h| h.is_alive()))
+            .unwrap_or(false);
+        if !alive {
+            return Err("在线音乐服务启动后异常退出（详情见 sidecar.log）".to_string());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    Ok(port)
+}
+
+async fn send_sidecar_once(
+    state: &ServerState,
+    port: u16,
+    method: &Method,
+    path_and_query: &str,
+    body: Option<&Value>,
+) -> Result<reqwest::Response, reqwest::Error> {
+    let url = format!("http://127.0.0.1:{port}{path_and_query}");
+    let mut req = if *method == Method::POST {
+        state.http_local.post(&url)
+    } else {
+        state.http_local.get(&url)
+    };
+    if let Some(b) = body {
+        req = req.json(b);
+    }
+    req.send().await
+}
+
 async fn sidecar_request(
     state: &ServerState,
     method: Method,
     path_and_query: &str,
     body: Option<Value>,
 ) -> Result<(StatusCode, Value), String> {
-    if state.sidecar_port == 0 {
-        return Err("在线音乐服务未启动（请确认已安装 Node.js）".to_string());
-    }
-    let url = format!("http://127.0.0.1:{}{}", state.sidecar_port, path_and_query);
-    let mut req = if method == Method::POST {
-        state.http.post(&url)
-    } else {
-        state.http.get(&url)
+    let port = ensure_sidecar_port(state, false).await?;
+    let resp = match send_sidecar_once(state, port, &method, path_and_query, body.as_ref()).await {
+        Ok(r) => r,
+        Err(first_err) => {
+            let alive = state
+                .sidecar
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().map(|h| h.is_alive()))
+                .unwrap_or(false);
+            if !alive {
+                let restarted_port = ensure_sidecar_port(state, true).await?;
+                send_sidecar_once(state, restarted_port, &method, path_and_query, body.as_ref())
+                    .await
+                    .map_err(|e| format!("无法连接在线音乐服务: {e}"))?
+            } else {
+                return Err(format!("无法连接在线音乐服务: {first_err}"));
+            }
+        }
     };
-    if let Some(b) = body {
-        req = req.json(&b);
-    }
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| format!("无法连接在线音乐服务: {e}"))?;
     let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     let json = resp.json::<Value>().await.unwrap_or_else(|_| json!({}));
     Ok((status, json))
@@ -692,16 +845,42 @@ fn valid_provider(provider: &str) -> bool {
     matches!(provider, "kugou" | "qq" | "bodian" | "netease" | "lxmusic")
 }
 
+fn clear_lx_audio_cache(state: &ServerState) {
+    state
+        .online_audio_cache
+        .lock()
+        .unwrap()
+        .retain(|k, _| !k.starts_with("lxmusic_"));
+}
+
+fn evict_online_audio_cache(state: &ServerState, track_id: &str, quality: Option<&str>) {
+    let cache_key = match quality {
+        Some(q) if !q.is_empty() => format!("{track_id}|{q}"),
+        _ => track_id.to_string(),
+    };
+    state.online_audio_cache.lock().unwrap().remove(&cache_key);
+}
+
 async fn lx_import_script(State(state): State<ServerState>, Json(body): Json<Value>) -> Response {
     match sidecar_request(&state, Method::POST, "/online/lxmusic/scripts/import", Some(body)).await {
-        Ok((st, val)) => (st, Json(val)).into_response(),
+        Ok((st, val)) => {
+            if st.is_success() {
+                clear_lx_audio_cache(&state);
+            }
+            (st, Json(val)).into_response()
+        }
         Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e }))).into_response(),
     }
 }
 
 async fn lx_import_url(State(state): State<ServerState>, Json(body): Json<Value>) -> Response {
     match sidecar_request(&state, Method::POST, "/online/lxmusic/scripts/import-url", Some(body)).await {
-        Ok((st, val)) => (st, Json(val)).into_response(),
+        Ok((st, val)) => {
+            if st.is_success() {
+                clear_lx_audio_cache(&state);
+            }
+            (st, Json(val)).into_response()
+        }
         Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e }))).into_response(),
     }
 }
@@ -722,14 +901,24 @@ async fn lx_check_script(State(state): State<ServerState>, Json(body): Json<Valu
 
 async fn lx_select_script(State(state): State<ServerState>, Json(body): Json<Value>) -> Response {
     match sidecar_request(&state, Method::POST, "/online/lxmusic/scripts/select", Some(body)).await {
-        Ok((st, val)) => (st, Json(val)).into_response(),
+        Ok((st, val)) => {
+            if st.is_success() {
+                clear_lx_audio_cache(&state);
+            }
+            (st, Json(val)).into_response()
+        }
         Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e }))).into_response(),
     }
 }
 
 async fn lx_remove_script(State(state): State<ServerState>, Json(body): Json<Value>) -> Response {
     match sidecar_request(&state, Method::POST, "/online/lxmusic/scripts/remove", Some(body)).await {
-        Ok((st, val)) => (st, Json(val)).into_response(),
+        Ok((st, val)) => {
+            if st.is_success() {
+                clear_lx_audio_cache(&state);
+            }
+            (st, Json(val)).into_response()
+        }
         Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e }))).into_response(),
     }
 }
@@ -870,11 +1059,53 @@ struct DownloadReq {
     dir: Option<String>,
 }
 
+fn online_source_to_lx_platform(source: &str) -> Option<&'static str> {
+    match source {
+        "netease" => Some("wy"),
+        "qq" => Some("tx"),
+        "kugou" => Some("kg"),
+        "bodian" => Some("kw"),
+        _ => None,
+    }
+}
+
+async fn try_lx_fallback_audio(
+    state: &ServerState,
+    track: &TrackRecord,
+    quality: Option<&str>,
+) -> Option<String> {
+    if track.title.trim().is_empty() {
+        return None;
+    }
+    let payload = json!({
+        "title": track.title,
+        "artist": track.artist,
+        "album": track.album,
+        "duration": track.duration,
+        "excludePlatform": online_source_to_lx_platform(&track.source).unwrap_or(""),
+        "quality": quality.unwrap_or("320k"),
+    });
+    let Ok((st, val)) =
+        sidecar_request(state, Method::POST, "/online/lxmusic/fallback-audio", Some(payload)).await
+    else {
+        return None;
+    };
+    if !st.is_success() {
+        return None;
+    }
+    let url = val.get("url").and_then(|v| v.as_str()).unwrap_or("").trim();
+    if url.is_empty() {
+        None
+    } else {
+        Some(url.to_string())
+    }
+}
+
 async fn resolve_online_audio_url(
     state: &ServerState,
     track: &TrackRecord,
     quality: Option<&str>,
-) -> Result<String, (StatusCode, String)> {
+) -> Result<(String, bool), (StatusCode, String)> {
     let cache_key = match quality {
         Some(q) if !q.is_empty() => format!("{}|{q}", track.id),
         _ => track.id.clone(),
@@ -892,15 +1123,18 @@ async fn resolve_online_audio_url(
             }
         });
     if let Some(u) = cached_url {
-        return Ok(u);
+        return Ok((u, true));
     }
     let mut meta = track.meta.clone().unwrap_or_else(|| json!({}));
-    if let Some(q) = quality {
-        if !q.is_empty() {
-            if let Some(obj) = meta.as_object_mut() {
+    if let Some(obj) = meta.as_object_mut() {
+        if let Some(q) = quality {
+            if !q.is_empty() {
                 obj.insert("quality".to_string(), json!(q));
             }
         }
+        obj.entry("title").or_insert_with(|| json!(track.title));
+        obj.entry("artist").or_insert_with(|| json!(track.artist));
+        obj.entry("duration").or_insert_with(|| json!(track.duration));
     }
     let res = sidecar_request(
         state,
@@ -909,31 +1143,67 @@ async fn resolve_online_audio_url(
         Some(meta),
     )
     .await;
-    let u = match res {
-        Ok((st, val)) if st.is_success() => val
-            .get("url")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string(),
+
+    let mut preview_url: Option<String> = None;
+    let primary_err: Option<(StatusCode, String)> = match res {
+        Ok((st, val)) if st.is_success() => {
+            let u = val
+                .get("url")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let is_preview = val
+                .get("preview")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if !u.is_empty() && !is_preview {
+                state
+                    .online_audio_cache
+                    .lock()
+                    .unwrap()
+                    .insert(cache_key, (u.clone(), Instant::now()));
+                return Ok((u, false));
+            }
+            if !u.is_empty() {
+                preview_url = Some(u);
+                None
+            } else {
+                Some((StatusCode::BAD_GATEWAY, "播放地址为空".to_string()))
+            }
+        }
         Ok((_, val)) => {
             let msg = val
                 .get("error")
                 .and_then(|v| v.as_str())
                 .unwrap_or("获取播放地址失败")
                 .to_string();
-            return Err((StatusCode::BAD_GATEWAY, msg));
+            Some((StatusCode::BAD_GATEWAY, msg))
         }
-        Err(e) => return Err((StatusCode::BAD_GATEWAY, e)),
+        Err(e) => Some((StatusCode::BAD_GATEWAY, e)),
     };
-    if u.is_empty() {
-        return Err((StatusCode::BAD_GATEWAY, "播放地址为空".to_string()));
+
+    if track.source != "lxmusic" {
+        if let Some(fb_url) = try_lx_fallback_audio(state, track, quality).await {
+            state
+                .online_audio_cache
+                .lock()
+                .unwrap()
+                .insert(cache_key, (fb_url.clone(), Instant::now()));
+            return Ok((fb_url, false));
+        }
     }
-    state
-        .online_audio_cache
-        .lock()
-        .unwrap()
-        .insert(cache_key, (u.clone(), Instant::now()));
-    Ok(u)
+
+    if let Some(u) = preview_url {
+        state
+            .online_audio_cache
+            .lock()
+            .unwrap()
+            .insert(cache_key, (u.clone(), Instant::now()));
+        return Ok((u, false));
+    }
+
+    Err(primary_err.unwrap_or((StatusCode::BAD_GATEWAY, "获取播放地址失败".to_string())))
 }
 
 fn sanitize_filename(name: &str) -> String {
@@ -975,6 +1245,19 @@ fn audio_ext_from_response(content_type: &str, url: &str) -> &'static str {
     "mp3"
 }
 
+fn calc_progress_percent(loaded: u64, total: Option<u64>) -> Option<u8> {
+    let total = total.filter(|&t| t > 0)?;
+    Some(((loaded.saturating_mul(100)) / total).min(100) as u8)
+}
+
+async fn write_ndjson(w: &mut tokio::io::DuplexStream, val: Value) {
+    if let Ok(mut line) = serde_json::to_string(&val) {
+        line.push('\n');
+        let _ = w.write_all(line.as_bytes()).await;
+        let _ = w.flush().await;
+    }
+}
+
 async fn download_track_audio(
     State(state): State<ServerState>,
     AxumPath(id): AxumPath<String>,
@@ -994,56 +1277,6 @@ async fn download_track_audio(
     let (requested_quality, requested_dir) = body
         .map(|Json(req)| (req.quality, req.dir))
         .unwrap_or((None, None));
-    let stream_url = match resolve_online_audio_url(&state, &track, requested_quality.as_deref()).await {
-        Ok(u) => u,
-        Err((st, msg)) => return (st, Json(json!({ "error": msg }))).into_response(),
-    };
-    let mut req = state.http.get(&stream_url).header(header::USER_AGENT, BROWSER_UA);
-    if let Some(referer) = referer_for_url(&stream_url) {
-        req = req.header(header::REFERER, referer);
-    }
-    let resp = match req.send().await {
-        Ok(r) => r,
-        Err(e) => {
-            return (
-                StatusCode::BAD_GATEWAY,
-                Json(json!({ "error": format!("下载失败: {e}") })),
-            )
-                .into_response();
-        }
-    };
-    if !resp.status().is_success() {
-        return (
-            StatusCode::BAD_GATEWAY,
-            Json(json!({ "error": format!("下载失败 (HTTP {})", resp.status().as_u16()) })),
-        )
-            .into_response();
-    }
-    let ct = resp
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_string();
-    let ext = audio_ext_from_response(&ct, &stream_url);
-    let bytes = match resp.bytes().await {
-        Ok(b) => b,
-        Err(e) => {
-            return (
-                StatusCode::BAD_GATEWAY,
-                Json(json!({ "error": format!("读取音频失败: {e}") })),
-            )
-                .into_response();
-        }
-    };
-    if bytes.is_empty() {
-        return (
-            StatusCode::BAD_GATEWAY,
-            Json(json!({ "error": "下载到的音频为空" })),
-        )
-            .into_response();
-    }
-
     let dl_dir = match requested_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(raw) => {
             let p = std::path::PathBuf::from(raw);
@@ -1068,44 +1301,258 @@ async fn download_track_audio(
         )
             .into_response();
     }
-    let base_name = if track.artist.trim().is_empty() {
-        sanitize_filename(&track.title)
-    } else {
-        sanitize_filename(&format!("{} - {}", track.artist.trim(), track.title.trim()))
-    };
-    let dest = dl_dir.join(format!("{base_name}.{ext}"));
-    if let Err(e) = fs::write(&dest, &bytes) {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": format!("写入文件失败: {e}") })),
+
+    let (mut writer, reader) = tokio::io::duplex(16 * 1024);
+    tokio::spawn(async move {
+        write_ndjson(
+            &mut writer,
+            json!({ "type": "progress", "stage": "resolving", "loaded": 0, "total": null, "percent": null }),
         )
-            .into_response();
-    }
+        .await;
 
-    let dest_str = dest.to_string_lossy().to_string();
-    let scanned = scan_single_file(&dest, None);
-    if let Some(ref rec) = scanned {
-        let mut store = state.store.lock().unwrap();
-        if !store
-            .standalone_files
-            .iter()
-            .any(|x| path_eq(x, &dest_str))
-        {
-            store.standalone_files.push(dest_str.clone());
+        let (mut stream_url, from_cache) =
+            match resolve_online_audio_url(&state, &track, requested_quality.as_deref()).await {
+                Ok(res) => res,
+                Err((_, msg)) => {
+                    write_ndjson(&mut writer, json!({ "type": "error", "error": msg })).await;
+                    return;
+                }
+            };
+        let mut resp = match send_online_audio_request(&state, &stream_url, None).await {
+            Ok(r) if r.status().is_success() => r,
+            other => {
+                evict_online_audio_cache(&state, &track.id, requested_quality.as_deref());
+                if from_cache {
+                    if let Ok((fresh_url, _)) =
+                        resolve_online_audio_url(&state, &track, requested_quality.as_deref()).await
+                    {
+                        stream_url = fresh_url;
+                        match send_online_audio_request(&state, &stream_url, None).await {
+                            Ok(r) if r.status().is_success() => r,
+                            Ok(r) => {
+                                evict_online_audio_cache(&state, &track.id, requested_quality.as_deref());
+                                write_ndjson(
+                                    &mut writer,
+                                    json!({ "type": "error", "error": format!("下载失败 (HTTP {})", r.status().as_u16()) }),
+                                )
+                                .await;
+                                return;
+                            }
+                            Err(e) => {
+                                evict_online_audio_cache(&state, &track.id, requested_quality.as_deref());
+                                write_ndjson(&mut writer, json!({ "type": "error", "error": format!("下载失败: {e}") })).await;
+                                return;
+                            }
+                        }
+                    } else {
+                        write_ndjson(&mut writer, json!({ "type": "error", "error": "重新获取下载地址失败" })).await;
+                        return;
+                    }
+                } else {
+                    match other {
+                        Ok(r) => {
+                            write_ndjson(
+                                &mut writer,
+                                json!({ "type": "error", "error": format!("下载失败 (HTTP {})", r.status().as_u16()) }),
+                            )
+                            .await;
+                        }
+                        Err(e) => {
+                            write_ndjson(&mut writer, json!({ "type": "error", "error": format!("下载失败: {e}") })).await;
+                        }
+                    }
+                    return;
+                }
+            }
+        };
+        let ct = resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let ext = audio_ext_from_response(&ct, &stream_url);
+        let total = resp.content_length();
+
+        let base_name = if track.artist.trim().is_empty() {
+            sanitize_filename(&track.title)
+        } else {
+            sanitize_filename(&format!("{} - {}", track.artist.trim(), track.title.trim()))
+        };
+        let dest = dl_dir.join(format!("{base_name}.{ext}"));
+        let tmp = dl_dir.join(format!(".yoyo-dl-{}.tmp", uuid::Uuid::new_v4()));
+        let mut out_file = match tokio::fs::File::create(&tmp).await {
+            Ok(f) => f,
+            Err(e) => {
+                write_ndjson(&mut writer, json!({ "type": "error", "error": format!("创建临时文件失败: {e}") })).await;
+                return;
+            }
+        };
+
+        write_ndjson(
+            &mut writer,
+            json!({
+                "type": "progress",
+                "stage": "downloading",
+                "loaded": 0,
+                "total": total,
+                "percent": calc_progress_percent(0, total)
+            }),
+        )
+        .await;
+
+        let mut written: u64 = 0;
+        let mut last_emit = Instant::now();
+        let mut last_emitted_bytes: u64 = 0;
+        loop {
+            match resp.chunk().await {
+                Ok(Some(chunk)) => {
+                    if let Err(e) = out_file.write_all(&chunk).await {
+                        drop(out_file);
+                        let _ = tokio::fs::remove_file(&tmp).await;
+                        write_ndjson(&mut writer, json!({ "type": "error", "error": format!("写入文件失败: {e}") })).await;
+                        return;
+                    }
+                    written += chunk.len() as u64;
+                    if last_emit.elapsed() >= Duration::from_millis(60)
+                        || written.saturating_sub(last_emitted_bytes) >= 65_536
+                        || total.is_some_and(|t| written >= t)
+                    {
+                        write_ndjson(
+                            &mut writer,
+                            json!({
+                                "type": "progress",
+                                "stage": "downloading",
+                                "loaded": written,
+                                "total": total,
+                                "percent": calc_progress_percent(written, total)
+                            }),
+                        )
+                        .await;
+                        last_emit = Instant::now();
+                        last_emitted_bytes = written;
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    drop(out_file);
+                    let _ = tokio::fs::remove_file(&tmp).await;
+                    write_ndjson(&mut writer, json!({ "type": "error", "error": format!("读取音频失败: {e}") })).await;
+                    return;
+                }
+            }
         }
-        store.upsert_tracks(vec![rec.clone()]);
-        let _ = save_store(&store);
-    }
+        if let Err(e) = out_file.flush().await {
+            drop(out_file);
+            let _ = tokio::fs::remove_file(&tmp).await;
+            write_ndjson(&mut writer, json!({ "type": "error", "error": format!("刷新文件失败: {e}") })).await;
+            return;
+        }
+        drop(out_file);
+        if written == 0 {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            write_ndjson(&mut writer, json!({ "type": "error", "error": "下载到的音频为空" })).await;
+            return;
+        }
 
-    (
-        StatusCode::OK,
-        Json(json!({
-            "ok": true,
-            "path": dest_str,
-            "track": scanned
-        })),
-    )
-        .into_response()
+        write_ndjson(
+            &mut writer,
+            json!({
+                "type": "progress",
+                "stage": "saving",
+                "loaded": written,
+                "total": total.or(Some(written)),
+                "percent": 100
+            }),
+        )
+        .await;
+
+        if let Err(e) = fs::rename(&tmp, &dest) {
+            let _ = fs::remove_file(&tmp);
+            write_ndjson(
+                &mut writer,
+                json!({ "type": "error", "error": format!("保存文件失败（文件可能正被占用）: {e}") }),
+            )
+            .await;
+            return;
+        }
+
+        let dest_str = dest.to_string_lossy().to_string();
+        let scanned = scan_single_file(&dest, None);
+        if let Some(ref rec) = scanned {
+            let mut store = state.store.lock().unwrap();
+            if !store
+                .standalone_files
+                .iter()
+                .any(|x| path_eq(x, &dest_str))
+            {
+                store.standalone_files.push(dest_str.clone());
+            }
+            store.upsert_tracks(vec![rec.clone()]);
+            let _ = save_store(&store);
+        }
+
+        write_ndjson(
+            &mut writer,
+            json!({
+                "type": "done",
+                "ok": true,
+                "path": dest_str,
+                "track": scanned
+            }),
+        )
+        .await;
+        let _ = writer.shutdown().await;
+    });
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/x-ndjson; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-cache")
+        .body(Body::from_stream(ReaderStream::new(reader)))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+async fn send_online_audio_request(
+    state: &ServerState,
+    stream_url: &str,
+    range: Option<&header::HeaderValue>,
+) -> Result<reqwest::Response, reqwest::Error> {
+    let use_insecure = url::Url::parse(stream_url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.eq_ignore_ascii_case("youthandroid2.kugou.com")))
+        .unwrap_or(false);
+    let client = if use_insecure {
+        &state.http_insecure
+    } else {
+        &state.http
+    };
+    let mut req = client.get(stream_url).header(header::USER_AGENT, BROWSER_UA);
+    if let Some(referer) = referer_for_url(stream_url) {
+        req = req.header(header::REFERER, referer);
+    }
+    if let Some(r) = range {
+        req = req.header(header::RANGE, r.clone());
+    }
+    req.send().await
+}
+
+fn build_audio_stream_response(resp: reqwest::Response) -> Response {
+    let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::OK);
+    let mut builder = Response::builder().status(status);
+    for name in [
+        header::CONTENT_TYPE,
+        header::CONTENT_LENGTH,
+        header::CONTENT_RANGE,
+        header::ACCEPT_RANGES,
+    ] {
+        if let Some(val) = resp.headers().get(&name) {
+            builder = builder.header(name, val.clone());
+        }
+    }
+    builder
+        .body(Body::from_stream(resp.bytes_stream()))
+        .unwrap_or_else(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Stream error").into_response())
 }
 
 async fn stream_track_audio(
@@ -1121,45 +1568,40 @@ async fn stream_track_audio(
 
     if is_online_source(&track.source) {
         let quality = query.get("quality").map(|s| s.as_str());
-        let stream_url = match resolve_online_audio_url(&state, &track, quality).await {
-            Ok(u) => u,
+        let range = req_headers.get(header::RANGE);
+        let (stream_url, from_cache) = match resolve_online_audio_url(&state, &track, quality).await
+        {
+            Ok(res) => res,
             Err((st, msg)) => return (st, msg).into_response(),
         };
-        let use_insecure = url::Url::parse(&stream_url)
-            .ok()
-            .and_then(|u| u.host_str().map(|h| h.eq_ignore_ascii_case("youthandroid2.kugou.com")))
-            .unwrap_or(false);
-        let client = if use_insecure {
-            &state.http_insecure
-        } else {
-            &state.http
+
+        let first = send_online_audio_request(&state, &stream_url, range).await;
+        let needs_retry = match &first {
+            Ok(resp) => !resp.status().is_success(),
+            Err(_) => true,
         };
-        let mut req = client.get(&stream_url).header(header::USER_AGENT, BROWSER_UA);
-        if let Some(referer) = referer_for_url(&stream_url) {
-            req = req.header(header::REFERER, referer);
-        }
-        if let Some(r) = req_headers.get(header::RANGE) {
-            req = req.header(header::RANGE, r.clone());
-        }
-        return match req.send().await {
-            Ok(resp) => {
-                let status =
-                    StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::OK);
-                let mut builder = Response::builder().status(status);
-                for name in [
-                    header::CONTENT_TYPE,
-                    header::CONTENT_LENGTH,
-                    header::CONTENT_RANGE,
-                    header::ACCEPT_RANGES,
-                ] {
-                    if let Some(val) = resp.headers().get(&name) {
-                        builder = builder.header(name, val.clone());
-                    }
+        if needs_retry {
+            evict_online_audio_cache(&state, &track.id, quality);
+            if from_cache {
+                if let Ok((fresh_url, _)) = resolve_online_audio_url(&state, &track, quality).await
+                {
+                    return match send_online_audio_request(&state, &fresh_url, range).await {
+                        Ok(resp) => {
+                            if !resp.status().is_success() {
+                                evict_online_audio_cache(&state, &track.id, quality);
+                            }
+                            build_audio_stream_response(resp)
+                        }
+                        Err(err) => {
+                            evict_online_audio_cache(&state, &track.id, quality);
+                            (StatusCode::BAD_GATEWAY, err.to_string()).into_response()
+                        }
+                    };
                 }
-                builder
-                    .body(Body::from_stream(resp.bytes_stream()))
-                    .unwrap_or_else(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Stream error").into_response())
             }
+        }
+        return match first {
+            Ok(resp) => build_audio_stream_response(resp),
             Err(err) => (StatusCode::BAD_GATEWAY, err.to_string()).into_response(),
         };
     }
@@ -1654,7 +2096,9 @@ async fn get_track_lyrics(
     };
     if is_online_source(&track.source) {
         let (mut lrc, fia) = read_remote_lyrics(&track.id);
-        if lrc.is_empty() {
+        let mut tlyric = String::new();
+        let mut rlyric = String::new();
+        if lrc.is_empty() || matches!(track.source.as_str(), "netease" | "qq") {
             let meta = track.meta.clone().unwrap_or_else(|| json!({}));
             let qs = match track.source.as_str() {
                 "bodian" => format!(
@@ -1691,8 +2135,20 @@ async fn get_track_lyrics(
             if !qs.is_empty() {
                 if let Ok((st, val)) = sidecar_request(&state, Method::GET, &qs, None).await {
                     if st.is_success() {
-                        lrc = val
-                            .get("lyrics")
+                        if lrc.is_empty() {
+                            lrc = val
+                                .get("lyrics")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                        }
+                        tlyric = val
+                            .get("tlyric")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        rlyric = val
+                            .get("rlyric")
                             .and_then(|v| v.as_str())
                             .unwrap_or("")
                             .to_string();
@@ -1703,7 +2159,11 @@ async fn get_track_lyrics(
         if lrc.trim().is_empty() {
             lrc = try_auto_match_and_cache(&state, &track).await;
         }
-        return (StatusCode::OK, Json(json!({ "lyrics": lrc, "fia": fia }))).into_response();
+        return (
+            StatusCode::OK,
+            Json(json!({ "lyrics": lrc, "tlyric": tlyric, "rlyric": rlyric, "fia": fia })),
+        )
+            .into_response();
     }
     if track.source == "navidrome" {
         let (mut lrc, fia) = read_remote_lyrics(&track.id);
@@ -1829,7 +2289,7 @@ async fn align_track_lyrics(
         raw_lyrics,
         state.sidecar_dir.clone(),
         state.store.clone(),
-        state.http.clone(),
+        state.http_local.clone(),
         state.listen_port.load(Ordering::Relaxed),
     ) {
         Ok(job) => (StatusCode::OK, Json(json!({ "ok": true, "align_job": job }))).into_response(),
@@ -1865,6 +2325,10 @@ mod tests {
         assert_eq!(audio_ext_from_response("audio/flac", "https://x/a.mp3"), "flac");
         assert_eq!(audio_ext_from_response("application/octet-stream", "https://x/a.m4a?t=1"), "m4a");
         assert_eq!(audio_ext_from_response("", "https://x/stream"), "mp3");
+        assert_eq!(calc_progress_percent(0, None), None);
+        assert_eq!(calc_progress_percent(50, Some(0)), None);
+        assert_eq!(calc_progress_percent(50, Some(200)), Some(25));
+        assert_eq!(calc_progress_percent(250, Some(200)), Some(100));
     }
 
     #[test]
@@ -1879,5 +2343,26 @@ mod tests {
         assert!(b.starts_with("guofeng"), "expected guofeng cover, got {b}");
         let c = pick_default_cover_name("t3", "无人之岛", "任然", "");
         assert!(COVER_FALLBACK_ORDER.contains(&c));
+    }
+
+    #[test]
+    fn local_origin_and_host_guards() {
+        assert!(is_allowed_local_host("127.0.0.1:37821"));
+        assert!(is_allowed_local_host("localhost:37821"));
+        assert!(!is_allowed_local_host("evil.example:37821"));
+        assert!(is_allowed_origin("http://127.0.0.1:37821", 37821));
+        assert!(is_allowed_origin("tauri://localhost", 37821));
+        assert!(!is_allowed_origin("https://evil.example", 37821));
+        assert!(!is_allowed_origin("http://127.0.0.1:9999", 37821));
+    }
+
+    #[test]
+    fn online_source_maps_to_lx_platform() {
+        assert_eq!(online_source_to_lx_platform("netease"), Some("wy"));
+        assert_eq!(online_source_to_lx_platform("qq"), Some("tx"));
+        assert_eq!(online_source_to_lx_platform("kugou"), Some("kg"));
+        assert_eq!(online_source_to_lx_platform("bodian"), Some("kw"));
+        assert_eq!(online_source_to_lx_platform("lxmusic"), None);
+        assert_eq!(online_source_to_lx_platform("local"), None);
     }
 }

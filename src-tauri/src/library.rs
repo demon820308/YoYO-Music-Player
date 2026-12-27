@@ -113,11 +113,23 @@ pub fn save_store(store: &LibraryStore) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("无法创建数据目录: {e}"))?;
     }
-    let tmp = path.with_extension("json.tmp");
+    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
     let body = serde_json::to_string_pretty(store).map_err(|e| e.to_string())?;
     fs::write(&tmp, body).map_err(|e| format!("写入曲库失败: {e}"))?;
-    fs::rename(&tmp, &path).map_err(|e| format!("保存曲库失败: {e}"))?;
-    Ok(())
+    let mut last_err = None;
+    for attempt in 0..5 {
+        match fs::rename(&tmp, &path) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                std::thread::sleep(std::time::Duration::from_millis(20 * (attempt + 1)));
+            }
+        }
+    }
+    let _ = fs::remove_file(&tmp);
+    let err = last_err.map(|e| e.to_string()).unwrap_or_default();
+    eprintln!("save_store rename failed: {err}");
+    Err(format!("保存曲库失败: {err}"))
 }
 
 pub fn is_audio_file(path: &Path) -> bool {

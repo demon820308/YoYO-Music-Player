@@ -151,6 +151,22 @@
 
     <div id="track-list" class="track-list"></div>
 
+    <div class="audio-tools-bar">
+      <div class="audio-tool-item">
+        <select id="sleep-timer-select" class="field-input lx-select audio-tool-select" title="定时停止播放" aria-label="定时停止播放">
+          <option value="off">定时停止：关</option>
+          <option value="15">15 分钟后停止</option>
+          <option value="30">30 分钟后停止</option>
+          <option value="60">60 分钟后停止</option>
+          <option value="track">播完本曲停止</option>
+        </select>
+        <span id="sleep-timer-badge" class="sleep-timer-badge" hidden></span>
+      </div>
+      <select id="audio-sink-select" class="field-input lx-select audio-tool-select" title="音频输出设备" aria-label="音频输出设备" hidden>
+        <option value="">默认输出设备</option>
+      </select>
+    </div>
+
     <footer class="drawer-footer">
       <span id="library-summary">0 首歌曲</span>
       <span class="hint">支持直接拖入音乐文件夹或音频文件</span>

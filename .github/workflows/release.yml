@@ -54,6 +54,20 @@ jobs:
         working-directory: sidecar
         run: npm ci
 
+      - name: Stage bundled Node.js runtime (Windows)
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "sidecar/runtime" | Out-Null
+          Copy-Item (Get-Command node).Source "sidecar/runtime/node.exe" -Force
+
+      - name: Stage bundled Node.js runtime (Unix)
+        if: matrix.os != 'windows-latest'
+        run: |
+          mkdir -p sidecar/runtime
+          cp "$(command -v node)" sidecar/runtime/node
+          chmod +x sidecar/runtime/node
+
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
@@ -84,11 +98,11 @@ jobs:
           $outDir = "portable/YoYO-Music"
           New-Item -ItemType Directory -Force -Path "$outDir/assets", "$outDir/sidecar" | Out-Null
           Copy-Item "src-tauri/target/release/yoyo-music.exe" "$outDir/"
-          Copy-Item "src-tauri/target/release/*.dll" "$outDir/" -ErrorAction SilentlyContinue
           Copy-Item "assets/immersive" "$outDir/assets/immersive" -Recurse
           Copy-Item "frontend" "$outDir/frontend" -Recurse
           Copy-Item "sidecar/music-bridge.cjs", "sidecar/lxmusic.cjs", "sidecar/align-lyrics.py" "$outDir/sidecar/"
           Copy-Item "sidecar/node_modules" "$outDir/sidecar/node_modules" -Recurse
+          Copy-Item "sidecar/runtime" "$outDir/sidecar/runtime" -Recurse
           Compress-Archive -Path "$outDir/*" -DestinationPath $zipName -Force
           "PORTABLE_ZIP=$zipName" | Out-File -FilePath $env:GITHUB_ENV -Append
           "RELEASE_TAG=v$version" | Out-File -FilePath $env:GITHUB_ENV -Append

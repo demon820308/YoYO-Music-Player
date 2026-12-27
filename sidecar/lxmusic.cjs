@@ -22,7 +22,7 @@ const LX_SOURCES_README_URLS = [
   'https://raw.githubusercontent.com/pdone/lx-music-source/main/README.md',
 ];
 const LX_MS_PAGE_URL = 'https://lx-ms.pages.dev/';
-const SUPPORTED_PLATFORMS = ['wy', 'tx', 'kg', 'kw', 'mg'];
+const SUPPORTED_PLATFORMS = ['wy', 'tx', 'kg', 'kw'];
 const LX_QUALITIES = ['128k', '320k', 'flac', 'flac24bit'];
 const BROWSER_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
@@ -366,8 +366,29 @@ async function loadScriptIntoSandbox(scriptRecord, timeoutMs = 8000) {
     utils: createLxUtils(),
   };
 
+  const activeTimers = new Set();
+  const safeSetTimeout = (fn, delay, ...args) => {
+    const id = setTimeout(() => {
+      activeTimers.delete(id);
+      try {
+        if (typeof fn === 'function') fn(...args);
+      } catch {}
+    }, delay);
+    activeTimers.add(id);
+    return id;
+  };
+  const safeClearTimeout = (id) => {
+    activeTimers.delete(id);
+    clearTimeout(id);
+  };
+  const dispose = () => {
+    for (const id of activeTimers) clearTimeout(id);
+    activeTimers.clear();
+  };
+
   const sandbox = {
     lx,
+    Buffer,
     console: {
       log: () => {},
       info: () => {},
@@ -378,8 +399,8 @@ async function loadScriptIntoSandbox(scriptRecord, timeoutMs = 8000) {
     URLSearchParams,
     TextEncoder,
     TextDecoder,
-    setTimeout,
-    clearTimeout,
+    setTimeout: safeSetTimeout,
+    clearTimeout: safeClearTimeout,
     atob: (s) => Buffer.from(String(s), 'base64').toString('binary'),
     btoa: (s) => Buffer.from(String(s), 'binary').toString('base64'),
   };
@@ -404,6 +425,7 @@ async function loadScriptIntoSandbox(scriptRecord, timeoutMs = 8000) {
       });
     }
   } catch (err) {
+    dispose();
     throw new Error(`脚本执行出错: ${err instanceof Error ? err.message : String(err)}`);
   }
 
@@ -417,19 +439,23 @@ async function loadScriptIntoSandbox(scriptRecord, timeoutMs = 8000) {
   clearTimeout(timer);
 
   if (!inited) {
+    dispose();
     throw new Error(failure ? `脚本初始化失败: ${failure}` : '脚本未调用 lx.send("inited")');
   }
   const reqHandlers = handlers.get(EVENT_NAMES.request) || [];
   if (!reqHandlers.length) {
+    dispose();
     throw new Error('脚本未注册 lx.on("request") 回调');
   }
   const sources = sanitizeSources(declared);
   if (!Object.keys(sources).length) {
+    dispose();
     throw new Error('脚本未声明支持的音源平台（wy/tx/kg/kw）');
   }
 
   return {
     sources,
+    dispose,
     async call(payload, callTimeoutMs = 15000) {
       let lastErr = new Error('脚本未返回播放地址');
       for (const handler of reqHandlers) {
@@ -736,6 +762,101 @@ function pickQuality(supported, preferred = '320k') {
   return supported[0];
 }
 
+const VERSION_WORDS = [
+  'live', 'remix', 'dj', '伴奏', '纯音乐', '翻唱', 'cover',
+  '现场', 'acoustic', 'instrumental', 'demo', '合唱', '钢琴', '吉他',
+];
+
+function normalizeMatchText(str) {
+  return String(str || '')
+    .toLowerCase()
+    .replace(/[\s'.,，&"、()（）`~<>|/\[\]!！\-_·•]+/g, '');
+}
+
+function hasMatchingVersionWords(candTitle, targetTitle) {
+  const c = String(candTitle || '').toLowerCase();
+  const t = String(targetTitle || '').toLowerCase();
+  for (const word of VERSION_WORDS) {
+    if (c.includes(word) !== t.includes(word)) return false;
+  }
+  return true;
+}
+
+function splitArtistTokens(artist) {
+  return String(artist || '')
+    .split(/[、&;；/,，|]+/)
+    .map(normalizeMatchText)
+    .filter(Boolean);
+}
+
+function artistsOverlap(candArtist, targetArtist) {
+  const tNorm = normalizeMatchText(targetArtist);
+  if (!tNorm) return true;
+  const cNorm = normalizeMatchText(candArtist);
+  if (!cNorm) return false;
+  if (cNorm.includes(tNorm) || tNorm.includes(cNorm)) return true;
+  const tTokens = splitArtistTokens(targetArtist);
+  const cTokens = splitArtistTokens(candArtist);
+  return tTokens.some((tok) => cTokens.some((ct) => ct === tok || ct.includes(tok) || tok.includes(ct)));
+}
+
+function matchFallbackCandidate(candidates, target) {
+  if (!Array.isArray(candidates) || !candidates.length) return null;
+  const targetTitle = String(target?.title || '').trim();
+  const fTargetTitle = normalizeMatchText(targetTitle);
+  if (!fTargetTitle) return null;
+  const targetArtist = String(target?.artist || '').trim();
+  const fTargetArtist = normalizeMatchText(targetArtist);
+  const targetDur = Number(target?.duration) || 0;
+
+  let best = null;
+  let bestScore = 0;
+
+  for (const cand of candidates) {
+    const candTitle = String(cand?.title || '').trim();
+    const fCandTitle = normalizeMatchText(candTitle);
+    if (!fCandTitle) continue;
+    if (!hasMatchingVersionWords(candTitle, targetTitle)) continue;
+
+    const candDur = Number(cand?.duration) || 0;
+    if (targetDur > 0 && candDur > 0 && Math.abs(candDur - targetDur) > 5) continue;
+
+    const candArtist = String(cand?.artist || '').trim();
+    const fCandArtist = normalizeMatchText(candArtist);
+    const titleExact = fCandTitle === fTargetTitle;
+    const titleContains = !titleExact && (fCandTitle.includes(fTargetTitle) || fTargetTitle.includes(fCandTitle));
+    const artistOk = artistsOverlap(candArtist, targetArtist);
+
+    let score = 0;
+    if (titleExact && artistOk) {
+      score = 100;
+      if (targetDur > 0 && candDur > 0) score += Math.max(0, 5 - Math.abs(candDur - targetDur));
+    } else if (titleContains && fTargetArtist && fCandArtist === fTargetArtist) {
+      score = 70;
+    } else if (titleExact && !fTargetArtist) {
+      score = 60;
+    }
+
+    if (score > bestScore) {
+      bestScore = score;
+      best = cand;
+    }
+  }
+  return best;
+}
+
+async function validateAudioUrl(rawRes) {
+  const url = typeof rawRes === 'string'
+    ? rawRes.trim()
+    : (typeof rawRes?.url === 'string' ? rawRes.url.trim() : '');
+  if (!url) throw new Error('脚本未返回有效的播放地址');
+  if (url.length > 2048 || !/^https?:\/\//i.test(url)) {
+    throw new Error('脚本返回的播放地址格式无效');
+  }
+  await assertSafePublicUrl(url);
+  return url;
+}
+
 // ============================================================================
 // Remote Script Fetching, Discovery & Health Probing
 // ============================================================================
@@ -893,18 +1014,19 @@ function withTimeout(promise, ms, msg = '操作超时') {
 
 async function checkAudioReachable(audioUrl, timeoutMs = 6000) {
   await assertSafePublicUrl(audioUrl);
-  let res = await safeFetchRaw(audioUrl, {
-    method: 'HEAD',
-    headers: { 'User-Agent': BROWSER_UA },
-    timeoutMs,
-  });
-  if ([403, 405, 501].includes(res.statusCode)) {
-    res = await safeFetchRaw(audioUrl, {
-      method: 'GET',
-      headers: { 'User-Agent': BROWSER_UA, Range: 'bytes=0-1' },
+  try {
+    const res = await safeFetchRaw(audioUrl, {
+      method: 'HEAD',
+      headers: { 'User-Agent': BROWSER_UA },
       timeoutMs,
     });
-  }
+    if (res.statusCode >= 200 && res.statusCode < 400) return res.statusCode;
+  } catch {}
+  const res = await safeFetchRaw(audioUrl, {
+    method: 'GET',
+    headers: { 'User-Agent': BROWSER_UA, Range: 'bytes=0-1' },
+    timeoutMs,
+  });
   return res.statusCode;
 }
 
@@ -980,6 +1102,7 @@ function createLxManager({ sessionsDir, readJsonFile, writeJsonFile, makeTrackId
       store.scripts.push(tempRecord);
     }
     store.activeId = tempRecord.id;
+    runtime?.dispose?.();
     runtime = loaded;
     runtimeScriptId = tempRecord.id;
     persist();
@@ -1044,6 +1167,7 @@ function createLxManager({ sessionsDir, readJsonFile, writeJsonFile, makeTrackId
 
     const sourceKeys = Object.keys(loaded.sources || {});
     if (!sourceKeys.length) {
+      loaded.dispose?.();
       return {
         status: 'error',
         name: header.name,
@@ -1054,25 +1178,25 @@ function createLxManager({ sessionsDir, readJsonFile, writeJsonFile, makeTrackId
       };
     }
 
-    const plat = ['wy', 'tx', 'kg', 'kw', 'mg'].find((p) => sourceKeys.includes(p)) || sourceKeys[0];
-    let sampleTrack = null;
+    const plat = ['wy', 'tx', 'kg', 'kw'].find((p) => sourceKeys.includes(p)) || sourceKeys[0];
     try {
-      sampleTrack = await getProbeTrack(plat);
-    } catch {}
-    if (!sampleTrack) {
-      return {
-        status: 'loaded',
-        name: header.name,
-        version: header.version,
-        url: finalUrl,
-        sources: sourceKeys,
-        platform: plat,
-        error: '脚本已加载，但测试曲目搜索失败',
-        latencyMs: Date.now() - t0,
-      };
-    }
+      let sampleTrack = null;
+      try {
+        sampleTrack = await getProbeTrack(plat);
+      } catch {}
+      if (!sampleTrack) {
+        return {
+          status: 'loaded',
+          name: header.name,
+          version: header.version,
+          url: finalUrl,
+          sources: sourceKeys,
+          platform: plat,
+          error: '脚本已加载，但测试曲目搜索失败',
+          latencyMs: Date.now() - t0,
+        };
+      }
 
-    try {
       const quality = pickQuality(loaded.sources[plat]?.qualitys, '128k');
       const musicInfo = buildMusicInfo({ ...(sampleTrack.meta || sampleTrack), platform: plat });
       const rawRes = await withTimeout(
@@ -1128,6 +1252,8 @@ function createLxManager({ sessionsDir, readJsonFile, writeJsonFile, makeTrackId
         error: err.message,
         latencyMs: Date.now() - t0,
       };
+    } finally {
+      loaded.dispose?.();
     }
   }
 
@@ -1141,11 +1267,12 @@ function createLxManager({ sessionsDir, readJsonFile, writeJsonFile, makeTrackId
     if (subpath === '/scripts/import-url' && method === 'POST') {
       const candidates = [...new Set([String(body.url || '').trim(), ...(Array.isArray(body.mirrors) ? body.mirrors : [])].filter(Boolean))];
       if (!candidates.length) throw new Error('请输入脚本链接');
+      const canonicalUrl = candidates[0];
       let lastErr = null;
       for (const candidate of candidates) {
         try {
           const fetched = await fetchScriptFromUrl(candidate, 15000);
-          return await upsertScript(fetched.code, fetched.fileName, fetched.url);
+          return await upsertScript(fetched.code, fetched.fileName, canonicalUrl);
         } catch (err) {
           lastErr = err;
         }
@@ -1175,6 +1302,7 @@ function createLxManager({ sessionsDir, readJsonFile, writeJsonFile, makeTrackId
       if (!found) throw new Error('脚本不存在');
       const loaded = await loadScriptIntoSandbox(found);
       store.activeId = found.id;
+      runtime?.dispose?.();
       runtime = loaded;
       runtimeScriptId = found.id;
       persist();
@@ -1185,6 +1313,7 @@ function createLxManager({ sessionsDir, readJsonFile, writeJsonFile, makeTrackId
       store.scripts = store.scripts.filter((s) => s.id !== id);
       if (store.activeId === id) {
         store.activeId = store.scripts[0]?.id || '';
+        runtime?.dispose?.();
         runtime = null;
         runtimeScriptId = '';
       }
@@ -1198,25 +1327,100 @@ function createLxManager({ sessionsDir, readJsonFile, writeJsonFile, makeTrackId
       const tracks = await searchLxSongs(platform, q, limit, makeTrackId);
       return { tracks };
     }
+    async function resolveFallbackAudio(rt, script, params) {
+      const title = String(params?.title || params?.name || '').trim();
+      const artist = String(params?.artist || params?.singer || '').trim();
+      const duration = Number(params?.duration) || 0;
+      const excludePlatform = String(params?.excludePlatform || '').toLowerCase();
+      const preferred = typeof params?.quality === 'string' && LX_QUALITIES.includes(params.quality)
+        ? params.quality
+        : '320k';
+      if (!title) throw new Error('缺少曲目名称，无法跨源换源');
+
+      const platforms = SUPPORTED_PLATFORMS.filter(
+        (p) => p !== excludePlatform && script.sources?.[p],
+      );
+      if (!platforms.length) throw new Error('当前脚本没有可用于换源的其他平台');
+
+      const searchQuery = artist ? `${title} ${artist}` : title;
+      const searchResults = await Promise.all(
+        platforms.map(async (plat) => {
+          try {
+            const list = await withTimeout(
+              searchLxSongs(plat, searchQuery, 15, makeTrackId),
+              6000,
+              '搜索超时',
+            );
+            const matched = matchFallbackCandidate(list, { title, artist, duration });
+            return matched ? { plat, matched } : null;
+          } catch {
+            return null;
+          }
+        }),
+      );
+
+      let lastErr = new Error('跨源换源未找到可播放曲目');
+      for (const entry of searchResults) {
+        if (!entry) continue;
+        const { plat, matched } = entry;
+        const sourceDecl = script.sources?.[plat];
+        if (!sourceDecl) continue;
+        const quality = pickQuality(sourceDecl.qualitys, preferred);
+        const musicInfo = buildMusicInfo({ ...(matched.meta || matched), platform: plat });
+        try {
+          const rawRes = await rt.call(
+            { source: plat, action: 'musicUrl', info: { type: quality, musicInfo } },
+            10000,
+          );
+          const url = await validateAudioUrl(rawRes);
+          return { url, quality, platform: plat, fallback: true };
+        } catch (err) {
+          lastErr = err;
+        }
+      }
+      throw lastErr;
+    }
+
     if (subpath === '/audio' && method === 'POST') {
       const { runtime: rt, script } = await ensureRuntime();
       const platform = String(body.platform || '').toLowerCase();
       const sourceDecl = script.sources?.[platform];
-      if (!sourceDecl) {
-        throw new Error(`当前脚本「${script.name}」不支持平台: ${platform}`);
-      }
       const preferred = typeof body.quality === 'string' && LX_QUALITIES.includes(body.quality) ? body.quality : '320k';
-      const quality = pickQuality(sourceDecl.qualitys, preferred);
-      const musicInfo = buildMusicInfo(body);
-      const rawRes = await rt.call({
-        source: platform,
-        action: 'musicUrl',
-        info: { type: quality, musicInfo },
-      });
-      const url = typeof rawRes === 'string' ? rawRes : (typeof rawRes?.url === 'string' ? rawRes.url : '');
-      if (!url) throw new Error('脚本未返回有效的播放地址');
-      await assertSafePublicUrl(url);
-      return { url, quality };
+
+      let primaryErr = null;
+      if (sourceDecl) {
+        const quality = pickQuality(sourceDecl.qualitys, preferred);
+        const musicInfo = buildMusicInfo(body);
+        try {
+          const rawRes = await rt.call(
+            { source: platform, action: 'musicUrl', info: { type: quality, musicInfo } },
+            10000,
+          );
+          const url = await validateAudioUrl(rawRes);
+          return { url, quality };
+        } catch (err) {
+          primaryErr = err;
+        }
+      } else {
+        primaryErr = new Error(`当前脚本「${script.name}」不支持平台: ${platform}`);
+      }
+
+      if (body.title || body.name) {
+        try {
+          return await resolveFallbackAudio(rt, script, {
+            title: body.title || body.name,
+            artist: body.artist || body.singer || '',
+            duration: body.duration || 0,
+            excludePlatform: platform,
+            quality: preferred,
+          });
+        } catch {}
+      }
+      throw primaryErr;
+    }
+    if (subpath === '/fallback-audio' && method === 'POST') {
+      const { runtime: rt, script } = await ensureRuntime();
+      return resolveFallbackAudio(rt, script, body);
     }
     if (subpath === '/lyrics' && method === 'GET') {
       return { lyrics: '' };
@@ -1227,4 +1431,9 @@ function createLxManager({ sessionsDir, readJsonFile, writeJsonFile, makeTrackId
   return { handleLx, assertSafePublicUrl };
 }
 
-module.exports = { createLxManager, assertSafePublicUrl };
+module.exports = {
+  createLxManager,
+  assertSafePublicUrl,
+  matchFallbackCandidate,
+  validateAudioUrl,
+};

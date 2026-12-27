@@ -21,7 +21,7 @@ use crate::library::{
 use crate::sidecar::{path_eq, strip_verbatim_prefix, SidecarHandle};
 
 struct SharedStore(Arc<Mutex<LibraryStore>>);
-struct SharedSidecar(Mutex<Option<SidecarHandle>>);
+struct SharedSidecar(Arc<Mutex<Option<SidecarHandle>>>);
 struct SharedPort(Mutex<u16>);
 
 const ISLAND_CANVAS_W: f64 = 524.0;
@@ -196,6 +196,20 @@ fn start_island_hit_loop(app: AppHandle, hit_state: Arc<Mutex<IslandHitState>>) 
 }
 
 #[cfg(not(target_os = "linux"))]
+fn island_top_center_pos(app: &AppHandle) -> Option<tauri::PhysicalPosition<i32>> {
+    let mon = app
+        .get_webview_window("main")
+        .and_then(|w| w.current_monitor().ok().flatten())
+        .or_else(|| app.primary_monitor().ok().flatten())?;
+    let scale = mon.scale_factor();
+    let area = mon.work_area();
+    let top_offset = 10.0;
+    let px = area.position.x + ((area.size.width as f64 - ISLAND_CANVAS_W * scale) / 2.0).round() as i32;
+    let py = area.position.y + ((top_offset - ISLAND_PAD) * scale).round() as i32;
+    Some(tauri::PhysicalPosition::new(px, py))
+}
+
+#[cfg(not(target_os = "linux"))]
 #[tauri::command]
 async fn open_island(app: AppHandle, always_on_top: Option<bool>) -> Result<IslandDock, String> {
     let pin = always_on_top.unwrap_or(true);
@@ -204,46 +218,36 @@ async fn open_island(app: AppHandle, always_on_top: Option<bool>) -> Result<Isla
         return Err("本地服务尚未就绪".to_string());
     }
 
+    let top_center = IslandDock {
+        near_bottom: false,
+        align: "center",
+    };
+    let target_pos = island_top_center_pos(&app);
     let hit_arc = app.state::<SharedIslandHit>().0.clone();
     let dock = if let Some(existing) = app.get_webview_window("island") {
-        let cur_dock = {
+        {
             let mut st = hit_arc.lock().unwrap();
             st.hovered = false;
             st.keep_interactive = false;
-            st.dock
-        };
+            st.dock = top_center;
+        }
         let _ = existing.set_always_on_top(pin);
         let _ = existing.set_ignore_cursor_events(true);
+        let _ = existing.emit("island-dock", top_center);
         let _ = existing.emit("island-hover", false);
+        if let Some(pos) = target_pos {
+            let _ = existing.set_position(pos);
+        }
         let _ = existing.show();
-        cur_dock
+        top_center
     } else {
         let url: tauri::Url = format!("http://127.0.0.1:{port}/island.html")
             .parse()
             .map_err(|e| format!("灵动岛地址无效: {e}"))?;
 
-        let (pos_x, pos_y) = {
-            let mon = app
-                .get_webview_window("main")
-                .and_then(|w| w.current_monitor().ok().flatten())
-                .or_else(|| app.primary_monitor().ok().flatten());
-            if let Some(m) = mon {
-                let scale = m.scale_factor();
-                let area = m.work_area();
-                let ax = area.position.x as f64 / scale;
-                let ay = area.position.y as f64 / scale;
-                let aw = area.size.width as f64 / scale;
-                let top_offset = 10.0;
-                (ax + (aw - ISLAND_CANVAS_W) / 2.0, ay + top_offset - ISLAND_PAD)
-            } else {
-                (200.0, 0.0)
-            }
-        };
-
         let win = tauri::WebviewWindowBuilder::new(&app, "island", tauri::WebviewUrl::External(url))
             .title("YoYO Music Island")
             .inner_size(ISLAND_CANVAS_W, ISLAND_CANVAS_H)
-            .position(pos_x, pos_y)
             .decorations(false)
             .transparent(true)
             .always_on_top(pin)
@@ -254,6 +258,9 @@ async fn open_island(app: AppHandle, always_on_top: Option<bool>) -> Result<Isla
             .build()
             .map_err(|e| format!("创建灵动岛窗口失败: {e}"))?;
 
+        if let Some(pos) = target_pos {
+            let _ = win.set_position(pos);
+        }
         let _ = win.set_ignore_cursor_events(true);
 
         let app_clone = app.clone();
@@ -265,7 +272,11 @@ async fn open_island(app: AppHandle, always_on_top: Option<bool>) -> Result<Isla
         });
 
         start_island_hit_loop(app.clone(), hit_arc.clone());
-        hit_arc.lock().unwrap().dock
+        {
+            let mut st = hit_arc.lock().unwrap();
+            st.dock = top_center;
+        }
+        top_center
     };
 
     if let Some(main) = app.get_webview_window("main") {
@@ -460,7 +471,7 @@ async fn pick_lx_script(app: AppHandle) -> Result<Option<serde_json::Value>, Str
     })))
 }
 
-fn resolve_resource_dirs(app: &AppHandle) -> (PathBuf, PathBuf, PathBuf) {
+fn resolve_resource_dirs(app: &AppHandle) -> Result<(PathBuf, PathBuf, PathBuf), String> {
     if let Ok(res_dir) = app.path().resource_dir() {
         let fe = res_dir.join("frontend");
         let imm = res_dir.join("assets").join("immersive");
@@ -470,15 +481,29 @@ fn resolve_resource_dirs(app: &AppHandle) -> (PathBuf, PathBuf, PathBuf) {
             && imm.join("assets").is_dir()
             && sc.is_file()
         {
-            return (fe, imm, sc);
+            return Ok((fe, imm, sc));
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            return Err(format!(
+                "应用资源目录不完整（{}），请重新安装或完整解压后再启动",
+                res_dir.display()
+            ));
         }
     }
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
-    (
-        root.join("frontend"),
-        root.join("assets").join("immersive"),
-        root.join("sidecar").join("music-bridge.cjs"),
-    )
+    #[cfg(debug_assertions)]
+    {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
+        Ok((
+            root.join("frontend"),
+            root.join("assets").join("immersive"),
+            root.join("sidecar").join("music-bridge.cjs"),
+        ))
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        Err("无法定位应用资源目录，请重新安装或完整解压后再启动".to_string())
+    }
 }
 
 fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
@@ -571,10 +596,15 @@ fn import_dropped_paths(store_arc: Arc<Mutex<LibraryStore>>, paths: Vec<PathBuf>
 pub fn run() {
     let store = server::init_store();
     let align_manager = AlignManager::new();
+    let sidecar_slot: Arc<Mutex<Option<SidecarHandle>>> = Arc::new(Mutex::new(None));
+    let sidecar_slot_setup = sidecar_slot.clone();
     let app = tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            show_main_hide_island(app);
+        }))
         .plugin(tauri_plugin_dialog::init())
         .manage(SharedStore(store.clone()))
-        .manage(SharedSidecar(Mutex::new(None)))
+        .manage(SharedSidecar(sidecar_slot))
         .manage(SharedPort(Mutex::new(0)))
         .manage(SharedIslandHit(Arc::new(Mutex::new(IslandHitState::default()))))
         .manage(align_manager.clone())
@@ -593,14 +623,14 @@ pub fn run() {
             if let Err(err) = setup_tray(app.handle()) {
                 eprintln!("tray setup skipped/failed: {err}");
             }
-            let (fe_dir, imm_dir, sidecar_script) = resolve_resource_dirs(app.handle());
+            let (fe_dir, imm_dir, sidecar_script) = resolve_resource_dirs(app.handle())
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::NotFound, e))?;
             let sidecar_dir = sidecar_script
                 .parent()
                 .map(|p| p.to_path_buf())
                 .unwrap_or_else(|| PathBuf::from("."));
             let sidecar_handle = sidecar::start_sidecar(sidecar_script, app_data_dir());
-            let sidecar_port = sidecar_handle.as_ref().map(|h| h.port).unwrap_or(0);
-            *app.state::<SharedSidecar>().0.lock().unwrap() = sidecar_handle;
+            *sidecar_slot_setup.lock().unwrap() = sidecar_handle;
 
             let port = tauri::async_runtime::block_on(server::start_server(
                 fe_dir,
@@ -608,7 +638,7 @@ pub fn run() {
                 sidecar_dir,
                 store.clone(),
                 align_manager.clone(),
-                sidecar_port,
+                sidecar_slot_setup.clone(),
             ))
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
 

@@ -1,6 +1,8 @@
 /src-tauri/target/
 /src-tauri/gen/
 /sidecar/node_modules/
+/sidecar/runtime/node
+/sidecar/runtime/node.exe
 /data/
 .agents/
 .yoyo/

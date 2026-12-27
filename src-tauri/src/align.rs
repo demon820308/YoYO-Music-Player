@@ -523,12 +523,56 @@ fn peak_normalize(samples: &mut [f32]) {
     }
 }
 
-fn ort_environment() -> Result<&'static ort::environment::Environment, String> {
+fn ort_dylib_filename() -> &'static str {
+    #[cfg(target_os = "windows")]
+    {
+        "onnxruntime.dll"
+    }
+    #[cfg(target_os = "macos")]
+    {
+        "libonnxruntime.dylib"
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        "libonnxruntime.so"
+    }
+}
+
+fn find_ort_dylib(model_path: &Path) -> Option<PathBuf> {
+    if let Ok(env_path) = std::env::var("ORT_DYLIB_PATH") {
+        let p = PathBuf::from(env_path.trim());
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let name = ort_dylib_filename();
+    let mut candidates = Vec::new();
+    if let Some(dir) = model_path.parent() {
+        candidates.push(dir.join(name));
+    }
+    candidates.push(app_data_dir().join("models").join(name));
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            candidates.push(exe_dir.join(name));
+        }
+    }
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+fn ort_environment(model_path: &Path) -> Result<&'static ort::environment::Environment, String> {
     static ORT_ENV: std::sync::OnceLock<Result<ort::environment::Environment, String>> =
         std::sync::OnceLock::new();
     ORT_ENV
         .get_or_init(|| {
-            ort::init()
+            let dylib = find_ort_dylib(model_path).ok_or_else(|| {
+                format!(
+                    "未找到 ONNX Runtime 动态库 {}（可设置 ORT_DYLIB_PATH 或放到 {}）",
+                    ort_dylib_filename(),
+                    app_data_dir().join("models").display()
+                )
+            })?;
+            ort::init_from(&dylib)
+                .map_err(|e| format!("加载 ONNX Runtime ({}) 失败: {e}", dylib.display()))?
                 .with_name("yoyo-music-align")
                 .build()
                 .map_err(|e| format!("初始化 ONNX Runtime 环境失败: {e}"))
@@ -543,7 +587,7 @@ fn infer_emission(
     sample_rate: u32,
     cancelled: &AtomicBool,
 ) -> Result<(Vec<f32>, usize, usize), String> {
-    let env = ort_environment()?;
+    let env = ort_environment(model_path)?;
     let mut session = Session::builder(env)
         .map_err(|e| format!("初始化 ONNX Runtime 失败: {e}"))?
         .commit_from_file(model_path)

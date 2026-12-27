@@ -50,8 +50,11 @@ const state = {
   loopMode: "all",
   lastVol: 0.9,
   lyricsCache: {},
+  tlyricsCache: {},
+  rlyricsCache: {},
   fiaCache: {},
   parsedLyrics: [],
+  parsedTLyrics: [],
   drawerOpen: false,
   onlineProvider: "kugou",
   onlineTracks: [],
@@ -62,6 +65,7 @@ const state = {
   lxPlatform: "wy",
   lxQuality: localStorage.getItem("yoyo_lx_quality") || "320k",
   downloadDir: localStorage.getItem("yoyo_download_dir") || "",
+  downloads: {},
   alignJob: { active: false, track_id: "", device_mode: "", stage: "", error: "" },
 };
 
@@ -299,7 +303,10 @@ function buildSnapshot() {
     stemMode: "mix",
     stems: [],
     lyrics: state.parsedLyrics,
+    tlyrics: state.parsedTLyrics,
     rawLyrics: t ? (state.lyricsCache[t.id] || "") : "",
+    rawTLyrics: t ? (state.tlyricsCache[t.id] || "") : "",
+    rawRLyrics: t ? (state.rlyricsCache[t.id] || "") : "",
     fiaLyrics: t ? (state.fiaCache[t.id] || "") : "",
     aligning: Boolean(state.alignJob?.active && t && state.alignJob.track_id === t.id),
     alignBusyOther: Boolean(state.alignJob?.active && (!t || state.alignJob.track_id !== t.id)),
@@ -317,8 +324,7 @@ function buildSnapshot() {
 
 let lastIslandKey = "";
 
-function getCurrentLyricText() {
-  const lines = state.parsedLyrics;
+function getLyricLineAt(lines) {
   if (!Array.isArray(lines) || !lines.length) return "";
   const now = Number(audio.currentTime || 0) + 0.08;
   let idx = -1;
@@ -327,6 +333,10 @@ function getCurrentLyricText() {
     else break;
   }
   return idx >= 0 ? String(lines[idx].text || "").trim() : "";
+}
+
+function getCurrentLyricText() {
+  return getLyricLineAt(state.parsedLyrics);
 }
 
 function emitIslandState(force = false) {
@@ -350,6 +360,7 @@ function emitIslandState(force = false) {
     muted: Boolean(audio.muted || audio.volume <= 0),
     hasLyrics: Array.isArray(state.parsedLyrics) && state.parsedLyrics.length > 0,
     lyric: getCurrentLyricText(),
+    tlyric: getLyricLineAt(state.parsedTLyrics),
   };
   const key = `${payload.trackId}|${payload.paused}|${payload.currentTime}|${payload.duration}|${Math.round(payload.volume * 100)}|${payload.muted}|${payload.hasLyrics}|${payload.lyric}`;
   if (!force && key === lastIslandKey) return;
@@ -382,19 +393,24 @@ async function apiJson(url, options = {}) {
 async function loadLyricsFor(trackId) {
   if (!trackId) {
     state.parsedLyrics = [];
+    state.parsedTLyrics = [];
     return;
   }
   try {
     const res = await apiJson(`/api/library/tracks/${encodeURIComponent(trackId)}/lyrics`);
     state.lyricsCache[trackId] = res.lyrics || "";
+    state.tlyricsCache[trackId] = res.tlyric || "";
+    state.rlyricsCache[trackId] = res.rlyric || "";
     state.fiaCache[trackId] = res.fia || "";
     if (state.selectedTrackId === trackId) {
       state.parsedLyrics = parseLrc(res.lyrics || "");
+      state.parsedTLyrics = parseLrc(res.tlyric || "");
       notifySubscribers();
     }
   } catch {
     if (state.selectedTrackId === trackId) {
       state.parsedLyrics = [];
+      state.parsedTLyrics = [];
       notifySubscribers();
     }
   }
@@ -470,6 +486,7 @@ async function selectTrack(trackId, autoPlay = true, nextQueue = null) {
   if (autoPlay) ensureAnalyser();
   syncActiveTrackRows();
   state.parsedLyrics = parseLrc(state.lyricsCache[track.id] || "");
+  state.parsedTLyrics = parseLrc(state.tlyricsCache[track.id] || "");
   notifySubscribers();
   void loadLyricsFor(track.id);
   if (autoPlay) {
@@ -670,6 +687,8 @@ function installBridge() {
       if (id) void selectTrack(id, true);
     },
     setEqualizer,
+    setSleepTimer,
+    setAudioOutputDevice,
     shuffle: shuffleQueue,
     removeFromQueue,
     clearQueue,
@@ -885,9 +904,12 @@ function renderTracks() {
       dl.innerHTML = DL_ICON_SVG;
       dl.addEventListener("click", (e) => {
         e.stopPropagation();
-        void downloadLxTrack(t, dl);
+        void downloadLxTrack(t);
       });
       row.appendChild(dl);
+      if (state.downloads[t.id]) {
+        syncRowDownloadUI(row, state.downloads[t.id]);
+      }
     }
 
     const like = document.createElement("button");
@@ -911,31 +933,163 @@ const DL_SPIN_SVG =
 const DL_DONE_SVG =
   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>';
 
-async function downloadLxTrack(track, btn) {
-  if (btn.disabled) return;
-  btn.disabled = true;
-  btn.classList.add("loading");
-  btn.innerHTML = DL_SPIN_SVG;
+function fmtBytes(bytes) {
+  if (!Number.isFinite(bytes) || bytes < 0) return "0 B";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function formatDownloadLabel(dlState) {
+  if (dlState.stage === "resolving") return "解析中…";
+  if (dlState.stage === "saving") return "写入曲库…";
+  if (dlState.total > 0 && dlState.percent != null) {
+    return `${dlState.percent}% · ${fmtBytes(dlState.loaded)} / ${fmtBytes(dlState.total)}`;
+  }
+  if (dlState.loaded > 0) return `已下载 ${fmtBytes(dlState.loaded)}`;
+  return "准备下载…";
+}
+
+function syncRowDownloadUI(row, dlState) {
+  const meta = row.querySelector(".track-meta");
+  const btn = row.querySelector(".dl-btn");
+  let prog = row.querySelector(".dl-progress");
+
+  if (dlState?.status === "downloading") {
+    if (meta && !prog) {
+      prog = document.createElement("div");
+      prog.className = "dl-progress";
+      prog.innerHTML =
+        '<div class="dl-progress-bar"><div class="dl-progress-fill"></div></div><span class="dl-progress-text"></span>';
+      meta.appendChild(prog);
+    }
+    if (prog) {
+      const fill = prog.querySelector(".dl-progress-fill");
+      const text = prog.querySelector(".dl-progress-text");
+      if (dlState.percent != null) {
+        fill.classList.remove("indeterminate");
+        fill.style.width = `${dlState.percent}%`;
+      } else {
+        fill.classList.add("indeterminate");
+        fill.style.width = "";
+      }
+      text.textContent = formatDownloadLabel(dlState);
+    }
+    if (btn) {
+      btn.disabled = true;
+      btn.classList.remove("downloaded");
+      if (!btn.classList.contains("loading")) {
+        btn.classList.add("loading");
+        btn.innerHTML = DL_SPIN_SVG;
+      }
+      btn.title = formatDownloadLabel(dlState);
+    }
+    return;
+  }
+
+  if (prog) prog.remove();
+  if (!btn) return;
+  if (dlState?.status === "done") {
+    btn.disabled = true;
+    btn.classList.remove("loading");
+    btn.classList.add("downloaded");
+    btn.innerHTML = DL_DONE_SVG;
+    btn.title = "已下载到曲库";
+  } else {
+    btn.disabled = false;
+    btn.classList.remove("loading", "downloaded");
+    btn.innerHTML = DL_ICON_SVG;
+    btn.title = "下载到本地曲库";
+  }
+}
+
+function updateDownloadRowUI(trackId) {
+  for (const row of trackListEl.children) {
+    if (row.dataset?.trackId === trackId) {
+      syncRowDownloadUI(row, state.downloads[trackId]);
+    }
+  }
+}
+
+async function downloadLxTrack(track) {
+  const cur = state.downloads[track.id];
+  if (cur?.status === "downloading" || cur?.status === "done") return;
+
+  state.downloads[track.id] = {
+    status: "downloading",
+    stage: "resolving",
+    loaded: 0,
+    total: null,
+    percent: null,
+  };
+  updateDownloadRowUI(track.id);
+
   try {
-    const res = await apiJson(`/api/library/tracks/${encodeURIComponent(track.id)}/download`, {
+    const res = await fetch(`/api/library/tracks/${encodeURIComponent(track.id)}/download`, {
       method: "POST",
+      headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         quality: state.lxQuality,
         dir: state.downloadDir || undefined,
       }),
     });
-    btn.classList.remove("loading");
-    btn.innerHTML = DL_DONE_SVG;
-    btn.classList.add("downloaded");
-    if (res.track && !state.tracks.some((x) => x.id === res.track.id)) {
-      state.tracks.push(res.track);
+    if (!res.ok) {
+      const errData = await res.json().catch(() => ({}));
+      throw new Error(errData.error || `HTTP ${res.status}`);
     }
-    showToast(`已下载到曲库：${res.path}`);
+
+    let doneRes = null;
+    const handleEvent = (ev) => {
+      if (!ev || typeof ev !== "object") return;
+      if (ev.type === "progress") {
+        state.downloads[track.id] = {
+          status: "downloading",
+          stage: ev.stage || "downloading",
+          loaded: ev.loaded || 0,
+          total: ev.total ?? null,
+          percent: ev.percent ?? null,
+        };
+        updateDownloadRowUI(track.id);
+      } else if (ev.type === "error") {
+        throw new Error(ev.error || "下载失败");
+      } else if (ev.type === "done" || ev.ok) {
+        doneRes = ev;
+      }
+    };
+
+    if (res.body && typeof res.body.getReader === "function") {
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buf = "";
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        let nl;
+        while ((nl = buf.indexOf("\n")) !== -1) {
+          const line = buf.slice(0, nl).trim();
+          buf = buf.slice(nl + 1);
+          if (line) handleEvent(JSON.parse(line));
+        }
+      }
+      const tail = (buf + decoder.decode()).trim();
+      if (tail) handleEvent(JSON.parse(tail));
+    } else {
+      handleEvent(await res.json());
+    }
+
+    if (!doneRes) throw new Error("下载连接意外中断");
+
+    state.downloads[track.id] = { status: "done" };
+    updateDownloadRowUI(track.id);
+    if (doneRes.track && !state.tracks.some((x) => x.id === doneRes.track.id)) {
+      state.tracks.push(doneRes.track);
+    }
+    showToast(`已下载到曲库：${doneRes.path}`);
   } catch (err) {
-    btn.classList.remove("loading");
-    btn.innerHTML = DL_ICON_SVG;
-    btn.disabled = false;
-    showToast(`下载失败：${err.message || err}`);
+    delete state.downloads[track.id];
+    updateDownloadRowUI(track.id);
+    showToast(`下载失败：${err.message || err}`, true);
   }
 }
 
@@ -957,6 +1111,7 @@ function updateLxUI() {
   const rmBtn = $("btn-lx-remove");
   const scripts = state.lxStatus?.scripts || [];
   sel.innerHTML = "";
+  const fmtVer = (v) => (v ? (/^v/i.test(v) ? ` ${v}` : ` v${v}`) : "");
   if (!scripts.length) {
     const opt = document.createElement("option");
     opt.value = "";
@@ -967,8 +1122,7 @@ function updateLxUI() {
     for (const s of scripts) {
       const opt = document.createElement("option");
       opt.value = s.id;
-      const ver = s.version ? ` v${s.version}` : "";
-      opt.textContent = `${s.name}${ver}`;
+      opt.textContent = `${s.name}${fmtVer(s.version)}`;
       if (s.id === state.lxStatus.activeId) opt.selected = true;
       sel.appendChild(opt);
     }
@@ -993,7 +1147,8 @@ function updateLxSummary() {
   if (!el) return;
   const platLabels = { wy: "网易云", tx: "QQ", kg: "酷狗", kw: "酷我" };
   const script = state.lxStatus?.activeScript;
-  const scriptText = script ? `${script.name}${script.version ? ` v${script.version}` : ""}` : "未导入脚本";
+  const ver = script?.version ? (/^v/i.test(script.version) ? ` ${script.version}` : ` v${script.version}`) : "";
+  const scriptText = script ? `${script.name}${ver}` : "未导入脚本";
   const dirText = state.downloadDir || "默认目录";
   el.textContent = `${platLabels[state.lxPlatform] || "网易云"} · ${scriptText} · ${dirText}`;
 }
@@ -1040,17 +1195,25 @@ async function refreshOnlineStatus(provider = state.onlineProvider) {
   updateOnlineAccountUI();
 }
 
+let onlineSearchSeq = 0;
+
 async function runOnlineSearch() {
   const q = $("online-search-input").value.trim();
   if (!q) return;
+  const seq = ++onlineSearchSeq;
+  const provider = state.onlineProvider;
+  const platform = state.lxPlatform;
   const btn = $("btn-online-search");
   await withBusy(btn, async () => {
-    showToast(`正在搜索 ${PROVIDER_LABELS[state.onlineProvider]}…`);
+    const platLabels = { wy: "网易云", tx: "QQ", kg: "酷狗", kw: "酷我" };
+    const label = provider === "lxmusic" ? (platLabels[platform] || PROVIDER_LABELS[provider]) : PROVIDER_LABELS[provider];
+    showToast(`正在搜索 ${label}…`);
     try {
-      const platQs = state.onlineProvider === "lxmusic" ? `&platform=${encodeURIComponent(state.lxPlatform)}` : "";
+      const platQs = provider === "lxmusic" ? `&platform=${encodeURIComponent(platform)}` : "";
       const res = await apiJson(
-        `/api/online/${state.onlineProvider}/search?q=${encodeURIComponent(q)}&limit=30${platQs}`
+        `/api/online/${provider}/search?q=${encodeURIComponent(q)}&limit=30${platQs}`
       );
+      if (seq !== onlineSearchSeq) return;
       const likedIds = new Set(state.tracks.filter((t) => t.liked).map((t) => t.id));
       state.onlineTracks = (Array.isArray(res.tracks) ? res.tracks : []).map((t) => ({
         ...t,
@@ -1059,6 +1222,7 @@ async function runOnlineSearch() {
       renderTracks();
       if (!state.onlineTracks.length) showToast("未找到匹配歌曲");
     } catch (err) {
+      if (seq !== onlineSearchSeq) return;
       showToast(`搜索失败：${err.message}`, true);
     }
   });
@@ -1224,6 +1388,7 @@ function bindUI() {
     btn.addEventListener("click", () => {
       document.querySelectorAll(".provider-btn").forEach((b) => b.classList.remove("active"));
       btn.classList.add("active");
+      onlineSearchSeq++;
       state.onlineProvider = btn.dataset.provider || "kugou";
       state.onlineTracks = [];
       state.onlinePlaylists = [];
@@ -1487,6 +1652,7 @@ function bindUI() {
   $("lx-script-select").addEventListener("change", async (e) => {
     const id = e.target.value;
     if (!id) return;
+    const prevPlat = state.lxPlatform;
     try {
       const res = await apiJson("/api/online/lxmusic/scripts/select", {
         method: "POST",
@@ -1495,7 +1661,14 @@ function bindUI() {
       state.lxStatus = res;
       updateLxUI();
       showToast(`已切换：${res.activeScript?.name || ""}`);
+      if (state.lxPlatform !== prevPlat && $("online-search-input").value.trim()) {
+        onlineSearchSeq++;
+        state.onlineTracks = [];
+        renderTracks();
+        void runOnlineSearch();
+      }
     } catch (err) {
+      updateLxUI();
       showToast(`切换失败：${err.message}`);
     }
   });
@@ -1527,10 +1700,18 @@ function bindUI() {
   document.querySelectorAll(".lx-plat-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
       if (btn.disabled) return;
-      state.lxPlatform = btn.dataset.plat || "wy";
+      const nextPlat = btn.dataset.plat || "wy";
+      if (nextPlat === state.lxPlatform) return;
+      state.lxPlatform = nextPlat;
       document.querySelectorAll(".lx-plat-btn").forEach((b) => b.classList.remove("active"));
       btn.classList.add("active");
       updateLxSummary();
+      onlineSearchSeq++;
+      state.onlineTracks = [];
+      renderTracks();
+      if ($("online-search-input").value.trim()) {
+        void runOnlineSearch();
+      }
     });
   });
   $("lx-quality-select").addEventListener("change", (e) => {
@@ -1710,6 +1891,13 @@ function bindUI() {
   });
 
   audio.addEventListener("ended", () => {
+    if (sleepStopAfterTrack) {
+      clearSleepTimer(false);
+      showToast("定时停止：当前曲目已播完");
+      syncActiveTrackRows();
+      notifySubscribers();
+      return;
+    }
     if (state.loopMode === "one") {
       audio.currentTime = 0;
       audio.play().catch(() => {});
@@ -1746,8 +1934,11 @@ function bindUI() {
 
   audio.addEventListener("error", () => {
     const code = audio.error?.code;
+    const tr = currentTrack();
     const msg =
-      code === 2
+      tr?.source === "local" && (code === 4 || code === 2)
+        ? "本地音频文件可能已移动、删除或格式不受支持，可点击「重新扫描」更新曲库"
+        : code === 2
         ? "网络错误，音频加载失败"
         : code === 3
         ? "音频解码失败"
@@ -1868,7 +2059,150 @@ function bindWindowControls() {
   });
 }
 
+const AUDIO_SINK_KEY = "yoyo_audio_sink_id";
+let sleepTimerInterval = 0;
+let sleepStopAt = 0;
+let sleepStopAfterTrack = false;
+
+function updateSleepBadge() {
+  const badge = $("sleep-timer-badge");
+  if (!badge) return;
+  if (sleepStopAfterTrack) {
+    badge.textContent = "本曲后停";
+    badge.hidden = false;
+    return;
+  }
+  if (sleepStopAt > 0) {
+    const rem = Math.max(0, Math.ceil((sleepStopAt - Date.now()) / 1000));
+    const m = Math.floor(rem / 60);
+    const s = rem % 60;
+    badge.textContent = `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+    badge.hidden = false;
+    return;
+  }
+  badge.hidden = true;
+}
+
+function clearSleepTimer(resetSelect = true) {
+  if (sleepTimerInterval) {
+    clearInterval(sleepTimerInterval);
+    sleepTimerInterval = 0;
+  }
+  sleepStopAt = 0;
+  sleepStopAfterTrack = false;
+  if (resetSelect) {
+    const sel = $("sleep-timer-select");
+    if (sel) sel.value = "off";
+  }
+  updateSleepBadge();
+}
+
+function setSleepTimer(mode) {
+  clearSleepTimer(false);
+  const sel = $("sleep-timer-select");
+  if (sel && sel.value !== String(mode)) sel.value = String(mode);
+  if (!mode || mode === "off") {
+    showToast("已关闭定时停止");
+    return;
+  }
+  if (mode === "track") {
+    sleepStopAfterTrack = true;
+    updateSleepBadge();
+    showToast("将在当前曲目播完后停止");
+    return;
+  }
+  const mins = Number(mode);
+  if (!Number.isFinite(mins) || mins <= 0) return;
+  sleepStopAt = Date.now() + mins * 60 * 1000;
+  updateSleepBadge();
+  sleepTimerInterval = setInterval(() => {
+    if (Date.now() >= sleepStopAt) {
+      clearSleepTimer(true);
+      audio.pause();
+      showToast("定时时间到，已停止播放");
+      return;
+    }
+    updateSleepBadge();
+  }, 1000);
+  showToast(`已开启定时停止：${mins} 分钟`);
+}
+
+async function setAudioOutputDevice(deviceId) {
+  if (typeof audio.setSinkId !== "function") return false;
+  const id = String(deviceId || "");
+  try {
+    await audio.setSinkId(id);
+    try {
+      localStorage.setItem(AUDIO_SINK_KEY, id);
+    } catch {}
+    if (audioCtx?.state === "suspended") audioCtx.resume().catch(() => {});
+    return true;
+  } catch (err) {
+    showToast(`切换输出设备失败：${err?.message || "设备不可用"}`, true);
+    return false;
+  }
+}
+
+async function refreshAudioOutputDevices() {
+  const sel = $("audio-sink-select");
+  if (!sel || typeof audio.setSinkId !== "function" || !navigator.mediaDevices?.enumerateDevices) {
+    return;
+  }
+  try {
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    const outputs = devices.filter((d) => d.kind === "audiooutput");
+    if (!outputs.length) {
+      sel.hidden = true;
+      return;
+    }
+    let saved = "";
+    try {
+      saved = localStorage.getItem(AUDIO_SINK_KEY) || "";
+    } catch {}
+    sel.innerHTML = "";
+    outputs.forEach((dev, idx) => {
+      const opt = document.createElement("option");
+      opt.value = dev.deviceId;
+      opt.textContent = dev.label || (dev.deviceId === "default" ? "系统默认输出" : `音频输出 ${idx + 1}`);
+      sel.appendChild(opt);
+    });
+    if (saved && outputs.some((d) => d.deviceId === saved)) {
+      sel.value = saved;
+      void audio.setSinkId(saved).catch(() => {});
+    }
+    sel.hidden = false;
+  } catch {
+    sel.hidden = true;
+  }
+}
+
+function bindAudioTools() {
+  const sleepSel = $("sleep-timer-select");
+  if (sleepSel) {
+    sleepSel.addEventListener("change", () => setSleepTimer(sleepSel.value));
+  }
+  const sinkSel = $("audio-sink-select");
+  if (sinkSel) {
+    sinkSel.addEventListener("change", async () => {
+      const ok = await setAudioOutputDevice(sinkSel.value);
+      if (ok) {
+        const label = sinkSel.options[sinkSel.selectedIndex]?.textContent || "默认输出";
+        showToast(`输出设备已切换：${label}`);
+      }
+    });
+  }
+  void refreshAudioOutputDevices();
+  if (navigator.mediaDevices?.addEventListener) {
+    navigator.mediaDevices.addEventListener("devicechange", () => {
+      void refreshAudioOutputDevices();
+    });
+  }
+}
+
 async function init() {
+  if (window.location.protocol !== "http:" && window.location.protocol !== "https:") {
+    return;
+  }
   try {
     const savedLoop = localStorage.getItem(LOOP_KEY);
     if (savedLoop && LOOP_MODES.includes(savedLoop)) state.loopMode = savedLoop;
@@ -1885,6 +2219,7 @@ async function init() {
   // Install bridge BEFORE loading Folia iframe
   installBridge();
   bindUI();
+  bindAudioTools();
   bindWindowControls();
   frame.src = "/immersive/index.html";
 
