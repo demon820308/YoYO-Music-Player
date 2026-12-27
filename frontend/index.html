@@ -72,7 +72,10 @@
         <button id="btn-online-search" class="pill-btn primary" type="button">搜索</button>
       </div>
       <div id="online-account-row" class="online-account-row">
-        <span id="online-account-label" class="online-account-label">未登录</span>
+        <div class="online-account-info">
+          <span id="online-account-label" class="online-account-label">未登录</span>
+          <span id="online-vip-badge" class="vip-badge" hidden>VIP</span>
+        </div>
         <div class="action-row">
           <button id="btn-online-login" class="pill-btn primary" type="button">扫码登录</button>
           <button id="btn-online-playlists" class="pill-btn" type="button">我的歌单</button>
@@ -184,19 +187,29 @@
         <button class="pill-btn qr-ch-btn" data-ch="wechat" type="button">微信</button>
         <button class="pill-btn qr-ch-btn" data-ch="qqmusic" type="button">QQ音乐</button>
       </div>
-      <div class="qr-img-wrap">
-        <div id="qr-placeholder" class="qr-placeholder" aria-hidden="true">
-          <svg viewBox="0 0 64 64" width="64" height="64" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
-            <rect x="8" y="8" width="18" height="18" rx="3" />
-            <rect x="14" y="14" width="6" height="6" fill="currentColor" stroke="none" />
-            <rect x="38" y="8" width="18" height="18" rx="3" />
-            <rect x="44" y="14" width="6" height="6" fill="currentColor" stroke="none" />
-            <rect x="8" y="38" width="18" height="18" rx="3" />
-            <rect x="14" y="44" width="6" height="6" fill="currentColor" stroke="none" />
-            <path d="M38 38h6v6h-6zM50 38h6v6h-6zM38 50h6v6h-6zM50 50h6v6h-6zM44 44h6v6h-6z" fill="currentColor" stroke="none" />
-          </svg>
+      <div id="qr-frame" class="qr-frame" data-channel="qq">
+        <span class="qr-corner tl" aria-hidden="true"></span>
+        <span class="qr-corner tr" aria-hidden="true"></span>
+        <span class="qr-corner bl" aria-hidden="true"></span>
+        <span class="qr-corner br" aria-hidden="true"></span>
+        <div class="qr-img-wrap">
+          <div id="qr-placeholder" class="qr-placeholder" aria-hidden="true">
+            <svg viewBox="0 0 64 64" width="64" height="64" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="8" y="8" width="18" height="18" rx="3" />
+              <rect x="14" y="14" width="6" height="6" fill="currentColor" stroke="none" />
+              <rect x="38" y="8" width="18" height="18" rx="3" />
+              <rect x="44" y="14" width="6" height="6" fill="currentColor" stroke="none" />
+              <rect x="8" y="38" width="18" height="18" rx="3" />
+              <rect x="14" y="44" width="6" height="6" fill="currentColor" stroke="none" />
+              <path d="M38 38h6v6h-6zM50 38h6v6h-6zM38 50h6v6h-6zM50 50h6v6h-6zM44 44h6v6h-6z" fill="currentColor" stroke="none" />
+            </svg>
+          </div>
+          <img id="qr-img" alt="登录二维码" hidden />
+          <div id="qr-overlay" class="qr-overlay" hidden>
+            <span id="qr-overlay-text">二维码已过期</span>
+            <button id="btn-qr-overlay-refresh" class="pill-btn primary" type="button" hidden>点击刷新</button>
+          </div>
         </div>
-        <img id="qr-img" alt="登录二维码" hidden />
       </div>
       <div id="qr-status" class="qr-status">正在生成二维码…</div>
       <button id="btn-qr-refresh" class="pill-btn" type="button">刷新二维码</button>
@@ -242,6 +255,9 @@
       </div>
     </div>
   </div>
+
+  <div id="context-menu" class="ctx-menu" role="menu" hidden></div>
+  <div id="context-submenu" class="ctx-menu ctx-submenu" role="menu" hidden></div>
 
   <div id="toast" class="toast" hidden></div>
 

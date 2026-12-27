@@ -471,6 +471,60 @@ async fn pick_lx_script(app: AppHandle) -> Result<Option<serde_json::Value>, Str
     })))
 }
 
+#[tauri::command]
+fn reveal_in_explorer(path: String) -> Result<(), String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("路径为空".to_string());
+    }
+    let raw = PathBuf::from(trimmed);
+    if !raw.exists() {
+        return Err("文件或文件夹不存在".to_string());
+    }
+    let clean = std::fs::canonicalize(&raw)
+        .map(sidecar::strip_verbatim_prefix)
+        .unwrap_or(raw);
+
+    #[cfg(target_os = "windows")]
+    {
+        let mut cmd = std::process::Command::new("explorer.exe");
+        if clean.is_dir() {
+            cmd.arg(&clean);
+        } else {
+            cmd.arg(format!("/select,{}", clean.display()));
+        }
+        cmd.spawn()
+            .map_err(|e| format!("打开资源管理器失败: {e}"))?;
+        return Ok(());
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let mut cmd = std::process::Command::new("open");
+        if !clean.is_dir() {
+            cmd.arg("-R");
+        }
+        cmd.arg(&clean);
+        cmd.spawn()
+            .map_err(|e| format!("打开 Finder 失败: {e}"))?;
+        return Ok(());
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let target = if clean.is_dir() {
+            clean.as_path()
+        } else {
+            clean.parent().unwrap_or(clean.as_path())
+        };
+        std::process::Command::new("xdg-open")
+            .arg(target)
+            .spawn()
+            .map_err(|e| format!("打开文件管理器失败: {e}"))?;
+        return Ok(());
+    }
+}
+
 fn resolve_resource_dirs(app: &AppHandle) -> Result<(PathBuf, PathBuf, PathBuf), String> {
     if let Ok(res_dir) = app.path().resource_dir() {
         let fe = res_dir.join("frontend");
@@ -612,6 +666,7 @@ pub fn run() {
             pick_folder,
             pick_audio_files,
             pick_lx_script,
+            reveal_in_explorer,
             is_island_supported,
             open_island,
             close_island,

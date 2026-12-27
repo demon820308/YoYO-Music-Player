@@ -63,8 +63,8 @@ function readJsonFile(file, fallback) {
 
 function writeJsonFile(file, data) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = file + '.tmp';
-  fs.writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf8');
+  const tmp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(data, null, 2), { encoding: 'utf8', mode: 0o600 });
   fs.renameSync(tmp, file);
 }
 
@@ -130,6 +130,7 @@ function findFreePort() {
 // ============================================================================
 const BODIAN_SESSION_FILE = path.join(SESSIONS_DIR, 'bodian.json');
 let bodianApi = null;
+let bodianPendingQrKey = '';
 let bodianAvailable = Boolean(resolvePkgPath('bodian-music-api'));
 
 function getBodianApi() {
@@ -143,14 +144,21 @@ function getBodianApi() {
     state.deviceId = crypto.randomBytes(16).toString('hex');
     writeJsonFile(BODIAN_SESSION_FILE, state);
   }
+  // bodian-music-api relies on monotonic revision to guard against stale auth-required clears.
+  let revision = 0;
   const sessions = {
+    get revision() {
+      return revision;
+    },
     get: () => state.session || null,
     set: (next) => {
       state.session = next || null;
+      revision += 1;
       writeJsonFile(BODIAN_SESSION_FILE, state);
     },
     clear: () => {
       state.session = null;
+      revision += 1;
       writeJsonFile(BODIAN_SESSION_FILE, state);
     },
   };
@@ -174,6 +182,7 @@ function normalizeBodianTrack(raw) {
     duration: Math.max(0, Number(raw.duration) || 0),
     cover_url: fixKuwoCover(raw.albumPic || ''),
     has_lyrics: true,
+    vip: false,
     meta: { remoteId, freeSign },
   };
 }
@@ -192,6 +201,8 @@ function normalizeBodianQrStatus(data) {
 function formatBodianLyrics(payload) {
   if (!payload) return '';
   if (typeof payload === 'string') return payload;
+  if (typeof payload.mainText === 'string' && payload.mainText.trim()) return payload.mainText;
+  if (typeof payload.wordByWordText === 'string' && payload.wordByWordText.trim()) return payload.wordByWordText;
   if (typeof payload.lrc === 'string' && payload.lrc.trim()) return payload.lrc;
   if (typeof payload.lyric === 'string' && payload.lyric.trim()) return payload.lyric;
   if (Array.isArray(payload.lines) && payload.lines.length) {
@@ -224,28 +235,43 @@ async function handleBodian(subpath, method, query, body) {
             id: String(u.uid ?? u.id ?? ''),
             nickname: String(u.nickname || u.name || '波点用户'),
             avatarUrl: fixKuwoCover(u.avatarUrl || u.headImg || ''),
+            isVip: null,
+            vipLabel: '',
           }
         : null,
     };
   }
   if (subpath === '/qr/start' && method === 'POST') {
+    if (bodianPendingQrKey) {
+      await api.request('login_qr_cancel', { key: bodianPendingQrKey }).catch(() => {});
+      bodianPendingQrKey = '';
+    }
     const keyRes = await api.request('login_qr_key');
     if (!keyRes.ok) throw new Error(keyRes.error?.message || '获取二维码 key 失败');
     const key = String(keyRes.data?.key || keyRes.data?.unikey || keyRes.data?.qrKey || keyRes.data?.token || '');
-    const createRes = await api.request('login_qr_create', { key, qrimg: true });
+    const createRes = await api.request('login_qr_create', { key });
     if (!createRes.ok) throw new Error(createRes.error?.message || '生成二维码失败');
-    const qrImg = String(createRes.data?.qrimg || createRes.data?.qrImg || createRes.data?.base64 || createRes.data?.url || '');
+    const qrImg = String(
+      createRes.data?.imageUrl || createRes.data?.qrimg || createRes.data?.qrImg || createRes.data?.base64 || createRes.data?.url || ''
+    );
+    bodianPendingQrKey = key;
     return { key, qrImg };
   }
   if (subpath === '/qr/check' && method === 'GET') {
-    const res = await api.request('login_qr_check', { key: query.get('key') || '' });
+    const key = query.get('key') || '';
+    const res = await api.request('login_qr_check', { key });
     if (!res.ok) {
       if (res.error?.code === 'expired') return { status: 'expired', message: '二维码已过期' };
       return { status: 'waiting', message: res.error?.message || '等待扫码…' };
     }
-    return normalizeBodianQrStatus(res.data);
+    const normalized = normalizeBodianQrStatus(res.data);
+    if ((normalized.status === 'confirmed' || normalized.status === 'expired') && bodianPendingQrKey === key) {
+      bodianPendingQrKey = '';
+    }
+    return normalized;
   }
   if (subpath === '/logout' && method === 'POST') {
+    bodianPendingQrKey = '';
     await api.request('logout');
     return { ok: true };
   }
@@ -260,6 +286,7 @@ async function handleBodian(subpath, method, query, body) {
   }
   if (subpath === '/playlists' && method === 'GET') {
     const playlists = [];
+    const seen = new Set();
     const likedRes = await api.request('liked_songs', { limit: 1, offset: 0 }).catch(() => null);
     if (likedRes?.ok) {
       playlists.push({
@@ -272,32 +299,44 @@ async function handleBodian(subpath, method, query, body) {
     }
     const res = await api.request('user_playlists', { limit: 100, offset: 0 });
     if (!res.ok) throw new Error(res.error?.message || '获取波点歌单失败');
-    const rawList = Array.isArray(res.data?.list) ? res.data.list : (Array.isArray(res.data?.resultList) ? res.data.resultList : (Array.isArray(res.data) ? res.data : []));
-    for (const p of rawList) {
-      if (!p || !p.id) continue;
-      const source = Number(p.sourceType ?? (p.isOwned ? 5 : 4));
-      playlists.push({
-        id: String(p.id),
-        name: String(p.name || '未命名歌单'),
-        coverUrl: fixKuwoCover(p.pic || p.coverUrl || ''),
-        trackCount: Number(p.musicCount ?? p.musicCnt ?? 0),
-        meta: { source },
-      });
+    const toList = (v) => (Array.isArray(v) ? v : (Array.isArray(v?.playLists) ? v.playLists : (Array.isArray(v?.list) ? v.list : (Array.isArray(v?.resultList) ? v.resultList : []))));
+    const groups = [
+      { items: toList(res.data?.owned), defaultSource: 5 },
+      { items: toList(res.data?.collected), defaultSource: 4 },
+    ];
+    if (!groups[0].items.length && !groups[1].items.length) {
+      groups.push({ items: toList(res.data), defaultSource: 5 });
+    }
+    for (const { items, defaultSource } of groups) {
+      for (const p of items) {
+        if (!p || !p.id) continue;
+        const id = String(p.id);
+        if (seen.has(id)) continue;
+        seen.add(id);
+        const source = Number(p.sourceType ?? (p.isOwned ? 5 : defaultSource));
+        playlists.push({
+          id,
+          name: String(p.name || '未命名歌单'),
+          coverUrl: fixKuwoCover(p.pic || p.coverUrl || ''),
+          trackCount: Number(p.musicCount ?? p.musicCnt ?? p.total ?? 0),
+          meta: { source },
+        });
+      }
     }
     return { playlists };
   }
   if (subpath === '/playlist/tracks' && method === 'GET') {
     const id = query.get('id') || '';
     if (id === '__liked__') {
-      const res = await api.request('liked_songs', { limit: 200, offset: 0 });
+      const res = await api.request('liked_songs', { limit: 100, offset: 0 });
       if (!res.ok) throw new Error(res.error?.message || '获取喜欢列表失败');
-      const list = Array.isArray(res.data?.resultList) ? res.data.resultList : (Array.isArray(res.data?.list) ? res.data.list : []);
+      const list = Array.isArray(res.data?.list) ? res.data.list : (Array.isArray(res.data?.resultList) ? res.data.resultList : []);
       return { tracks: list.map(normalizeBodianTrack).filter(Boolean) };
     }
     const source = Number(query.get('source')) || 5;
-    const res = await api.request('playlist_tracks', { id, source, limit: 200, offset: 0 });
+    const res = await api.request('playlist_tracks', { id, source, limit: 100, offset: 0 });
     if (!res.ok) throw new Error(res.error?.message || '获取歌单曲目失败');
-    const list = Array.isArray(res.data?.resultList) ? res.data.resultList : (Array.isArray(res.data?.musicList) ? res.data.musicList : (Array.isArray(res.data?.list) ? res.data.list : []));
+    const list = Array.isArray(res.data?.list) ? res.data.list : (Array.isArray(res.data?.resultList) ? res.data.resultList : (Array.isArray(res.data?.musicList) ? res.data.musicList : []));
     return { tracks: list.map(normalizeBodianTrack).filter(Boolean) };
   }
   if (subpath === '/audio' && method === 'POST') {
@@ -379,7 +418,48 @@ async function callKugou(fnName, params = {}) {
   return res?.body ?? res;
 }
 
+const KUGOU_DEVICE_KEYS = ['dfid', 'KUGOU_API_PLATFORM', 'KUGOU_API_GUID', 'KUGOU_API_MID', 'KUGOU_API_DEV', 'KUGOU_API_MAC', 'KUGOU_API_WEBGL'];
+
+function ensureKugouDeviceCookies() {
+  let changed = false;
+  if (!kugouCookies.KUGOU_API_GUID) {
+    kugouCookies.KUGOU_API_GUID = crypto.createHash('md5').update(crypto.randomUUID()).digest('hex');
+    changed = true;
+  }
+  if (!kugouCookies.KUGOU_API_MID) {
+    const pkgDir = resolvePkgPath('kugoumusicapi');
+    let mid = '';
+    if (pkgDir) {
+      try {
+        const { calculateMid } = require(path.join(pkgDir, 'util', 'util'));
+        mid = String(calculateMid(kugouCookies.KUGOU_API_GUID) || '');
+      } catch {}
+    }
+    if (!mid) mid = BigInt('0x' + crypto.createHash('md5').update(kugouCookies.KUGOU_API_GUID).digest('hex')).toString(10);
+    kugouCookies.KUGOU_API_MID = mid;
+    changed = true;
+  }
+  if (!kugouCookies.KUGOU_API_DEV) {
+    kugouCookies.KUGOU_API_DEV = crypto.randomBytes(5).toString('hex').toUpperCase();
+    changed = true;
+  }
+  if (!kugouCookies.KUGOU_API_MAC) {
+    kugouCookies.KUGOU_API_MAC = '02:00:00:00:00:00';
+    changed = true;
+  }
+  if (!kugouCookies.KUGOU_API_WEBGL) {
+    kugouCookies.KUGOU_API_WEBGL = crypto.randomBytes(16).toString('hex');
+    changed = true;
+  }
+  if (!kugouCookies.KUGOU_API_PLATFORM) {
+    kugouCookies.KUGOU_API_PLATFORM = 'lite';
+    changed = true;
+  }
+  if (changed) writeJsonFile(KUGOU_SESSION_FILE, kugouCookies);
+}
+
 async function ensureKugouDfid() {
+  ensureKugouDeviceCookies();
   if (kugouCookies.dfid) return;
   try {
     await callKugou('register_dev', {});
@@ -403,6 +483,10 @@ function normalizeKugouTrack(raw) {
   const coverRaw = raw.Image || raw.img || raw.album_img || raw.trans_param?.union_cover || '';
   const albumId = String(raw.AlbumID || raw.album_id || '');
   const albumAudioId = String(raw.AlbumAudioID || raw.album_audio_id || raw.MixSongID || '');
+  const priv = Number(raw.privilege ?? raw.Privilege ?? 0);
+  const payType = Number(raw.pay_type ?? raw.pay_type_320 ?? 0);
+  const failProc = Number(raw.fail_process ?? 0);
+  const vip = priv === 8 || priv === 10 || payType === 3 || failProc === 4;
   return {
     id: makeTrackId('kugou', hash),
     source: 'kugou',
@@ -412,6 +496,7 @@ function normalizeKugouTrack(raw) {
     duration,
     cover_url: fixKugouCover(coverRaw),
     has_lyrics: true,
+    vip,
     meta: { hash, albumId, albumAudioId },
   };
 }
@@ -432,16 +517,34 @@ async function handleKugou(subpath, method, query, body) {
     try {
       const res = await callKugou('user_detail', {});
       const d = res?.data || res;
+      const vipType = Number(d?.vip_type ?? d?.vipType ?? kugouCookies.vip_type ?? 0);
+      const isVip = Boolean(d?.is_vip === 1 || d?.is_vip === true || vipType > 0);
       return {
         loggedIn: true,
         user: {
           id: String(d?.userid || kugouCookies.userid),
           nickname: String(d?.nickname || d?.username || '酷狗用户'),
           avatarUrl: fixKugouCover(d?.pic || ''),
+          isVip,
+          vipLabel: isVip ? 'VIP' : '',
         },
       };
-    } catch {
-      return { loggedIn: Boolean(kugouCookies.token), user: { id: String(kugouCookies.userid), nickname: '酷狗用户', avatarUrl: '' } };
+    } catch (err) {
+      // Upstream explicit error_code means rejected/expired credentials, not a transient network glitch.
+      if (err?.body && typeof err.body.error_code === 'number' && err.body.error_code !== 0) {
+        return { loggedIn: false, user: null, error: String(err.body.error_msg || err.body.msg || '酷狗登录态已失效') };
+      }
+      const fallbackVip = Number(kugouCookies.vip_type || 0) > 0;
+      return {
+        loggedIn: Boolean(kugouCookies.token),
+        user: {
+          id: String(kugouCookies.userid),
+          nickname: '酷狗用户',
+          avatarUrl: '',
+          isVip: kugouCookies.vip_type !== undefined ? fallbackVip : null,
+          vipLabel: fallbackVip ? 'VIP' : '',
+        },
+      };
     }
   }
   if (subpath === '/qr/start' && method === 'POST') {
@@ -470,7 +573,11 @@ async function handleKugou(subpath, method, query, body) {
     return { status: 'waiting', message: '请使用酷狗音乐 App 扫码' };
   }
   if (subpath === '/logout' && method === 'POST') {
-    kugouCookies = kugouCookies.dfid ? { dfid: kugouCookies.dfid } : {};
+    const next = {};
+    for (const k of KUGOU_DEVICE_KEYS) {
+      if (kugouCookies[k]) next[k] = kugouCookies[k];
+    }
+    kugouCookies = next;
     writeJsonFile(KUGOU_SESSION_FILE, kugouCookies);
     return { ok: true };
   }
@@ -565,11 +672,65 @@ async function handleKugou(subpath, method, query, body) {
 // ============================================================================
 // 3. QQ Music Adapter (lazy embedded server)
 // ============================================================================
-const QQ_STATE_FILE = path.join(SESSIONS_DIR, 'qq-state.json');
+const QQ_SESSION_FILE = path.join(SESSIONS_DIR, 'qq-session.json');
+const QQ_AUTH_SESSION_FILE = path.join(SESSIONS_DIR, 'qq-auth-sessions.enc.json');
 const QQ_DEVICE_FILE = path.join(SESSIONS_DIR, 'qq-device.json');
+let qqSessionState = readJsonFile(QQ_SESSION_FILE, { token: '', secret: '' });
+if (!qqSessionState || typeof qqSessionState !== 'object') qqSessionState = { token: '', secret: '' };
+let qqPendingQrKey = '';
 let qqAvailable = Boolean(resolvePkgPath('@yakult-green-tea/qq-music-api'));
 let qqPort = 0;
 let qqStartPromise = null;
+
+function ensureQqSessionSecret() {
+  if (typeof qqSessionState.secret === 'string' && qqSessionState.secret.length >= 32) {
+    return qqSessionState.secret;
+  }
+  qqSessionState.secret = crypto.randomBytes(32).toString('hex');
+  writeJsonFile(QQ_SESSION_FILE, qqSessionState);
+  return qqSessionState.secret;
+}
+
+function saveQqSessionToken(token) {
+  const next = String(token || '').trim();
+  if (qqSessionState.token === next) return;
+  qqSessionState.token = next;
+  writeJsonFile(QQ_SESSION_FILE, qqSessionState);
+}
+
+function extractQqSessionToken(resp) {
+  const candidates = [];
+  if (typeof resp?.json?.cookie === 'string') candidates.push(resp.json.cookie);
+  if (typeof resp?.json?.data?.cookie === 'string') candidates.push(resp.json.data.cookie);
+  const setCookie = resp?.headers?.['set-cookie'];
+  if (Array.isArray(setCookie)) candidates.push(...setCookie);
+  else if (typeof setCookie === 'string') candidates.push(setCookie);
+  for (const raw of candidates) {
+    for (const part of String(raw).split(';')) {
+      const idx = part.indexOf('=');
+      if (idx > 0 && part.slice(0, idx).trim() === 'qqmusic_session') {
+        const val = part.slice(idx + 1).trim();
+        if (val) return val;
+      }
+    }
+  }
+  return '';
+}
+
+function parseQqLoginStatus(json) {
+  const d = json?.data ?? json;
+  const profile = d?.profile || d?.user || null;
+  if (!profile || typeof profile !== 'object') return { loggedIn: false, user: null };
+  const info = profile.info && typeof profile.info === 'object' ? profile.info : null;
+  const id = String(profile.str_musicid || profile.musicid || profile.uin || profile.id || profile.userid || '');
+  const nickname = String(info?.nick || info?.nickname || profile.nickname || profile.nick || profile.name || '');
+  const avatarUrl = String(info?.headurl || info?.avatarUrl || profile.avatarUrl || profile.headurl || profile.avatar || '');
+  const loggedIn = Boolean(id || nickname);
+  return {
+    loggedIn,
+    user: loggedIn ? { id, nickname: nickname || 'QQ音乐用户', avatarUrl } : null,
+  };
+}
 
 async function ensureQqServer() {
   if (qqPort) return qqPort;
@@ -578,19 +739,23 @@ async function ensureQqServer() {
     const resolved = resolvePkgPath('@yakult-green-tea/qq-music-api');
     if (!resolved) throw new Error('未找到 @yakult-green-tea/qq-music-api');
     const port = await findFreePort();
+    const secret = ensureQqSessionSecret();
     const prevPort = process.env.PORT;
-    const prevState = process.env.QQ_API_STATE_FILE;
     const prevAuthState = process.env.QQ_AUTH_STATE_PATH;
+    const prevSessionPath = process.env.QQ_AUTH_SESSION_PATH;
+    const prevSessionSecret = process.env.QQ_SESSION_SECRET;
     process.env.PORT = String(port);
-    process.env.QQ_API_STATE_FILE = QQ_STATE_FILE;
     process.env.QQ_AUTH_STATE_PATH = QQ_DEVICE_FILE;
+    process.env.QQ_AUTH_SESSION_PATH = QQ_AUTH_SESSION_FILE;
+    process.env.QQ_SESSION_SECRET = secret;
     let mod;
     try {
       mod = require(resolved);
     } finally {
       if (prevPort === undefined) delete process.env.PORT; else process.env.PORT = prevPort;
-      if (prevState === undefined) delete process.env.QQ_API_STATE_FILE; else process.env.QQ_API_STATE_FILE = prevState;
       if (prevAuthState === undefined) delete process.env.QQ_AUTH_STATE_PATH; else process.env.QQ_AUTH_STATE_PATH = prevAuthState;
+      if (prevSessionPath === undefined) delete process.env.QQ_AUTH_SESSION_PATH; else process.env.QQ_AUTH_SESSION_PATH = prevSessionPath;
+      if (prevSessionSecret === undefined) delete process.env.QQ_SESSION_SECRET; else process.env.QQ_SESSION_SECRET = prevSessionSecret;
     }
     const server = mod?.server || mod?.default?.server;
     if (server && !server.listening) {
@@ -611,13 +776,17 @@ async function ensureQqServer() {
   }
 }
 
-async function qqFetch(endpoint, { method = 'GET', query = {}, body = null } = {}) {
+async function qqFetch(endpoint, { method = 'GET', query = {}, body = null, headers = {} } = {}) {
   const port = await ensureQqServer();
   const u = new URL(`http://127.0.0.1:${port}${endpoint}`);
   for (const [k, v] of Object.entries(query)) {
     if (v !== undefined && v !== null && String(v) !== '') u.searchParams.set(k, String(v));
   }
-  const resp = await httpRequestJson(u.toString(), { method, body, timeoutMs: 12000 });
+  const reqHeaders = { ...headers };
+  if (qqSessionState.token && !reqHeaders['x-qq-session']) {
+    reqHeaders['x-qq-session'] = qqSessionState.token;
+  }
+  const resp = await httpRequestJson(u.toString(), { method, headers: reqHeaders, body, timeoutMs: 12000 });
   return resp;
 }
 
@@ -637,6 +806,8 @@ function normalizeQqTrack(raw) {
   const coverUrl = albummid
     ? `https://y.gtimg.cn/music/photo_new/T002R500x500M000${albummid}.jpg`
     : '';
+  const payPlay = Number(raw.pay?.pay_play ?? raw.pay?.payplay ?? 0);
+  const vip = payPlay === 1 || Number(raw.vip) === 1;
   return {
     id: makeTrackId('qq', key),
     source: 'qq',
@@ -646,8 +817,20 @@ function normalizeQqTrack(raw) {
     duration,
     cover_url: coverUrl,
     has_lyrics: true,
+    vip,
     meta: { songmid, songid, albummid },
   };
+}
+
+function parseQqVipStatus(json) {
+  const d = json?.data && typeof json.data === 'object' ? json.data : json;
+  if (!d || typeof d !== 'object') return { isVip: null, vipLabel: '' };
+  const level = String(d.vipLevel || '').toLowerCase();
+  if (level === 'super') return { isVip: true, vipLabel: 'SVIP' };
+  if (level === 'green') return { isVip: true, vipLabel: 'VIP' };
+  if (level === 'free') return { isVip: false, vipLabel: '' };
+  if (typeof d.isVip === 'boolean') return { isVip: d.isVip, vipLabel: d.isVip ? 'VIP' : '' };
+  return { isVip: null, vipLabel: '' };
 }
 
 async function qqAnonymousSearch(q, limit) {
@@ -676,26 +859,33 @@ async function qqAnonymousSearch(q, limit) {
 
 async function handleQq(subpath, method, query, body) {
   if (subpath === '/status' && method === 'GET') {
+    if (!qqSessionState.token) return { loggedIn: false, user: null };
     try {
       const resp = await qqFetch('/login/status');
-      const d = resp.json?.data || resp.json;
-      const loggedIn = Boolean(d?.loggedIn || d?.isLoggedIn || d?.uin || d?.user?.uin || d?.user?.id);
-      const u = d?.user || d;
-      return {
-        loggedIn,
-        user: loggedIn
-          ? {
-              id: String(u?.uin || u?.id || u?.userid || ''),
-              nickname: String(u?.nickname || u?.nick || u?.name || 'QQ音乐用户'),
-              avatarUrl: String(u?.avatarUrl || u?.headurl || u?.avatar || ''),
-            }
-          : null,
-      };
+      const parsed = parseQqLoginStatus(resp.json);
+      if (!parsed.loggedIn && resp.status === 200) {
+        saveQqSessionToken('');
+      } else if (parsed.loggedIn && parsed.user) {
+        try {
+          const vipResp = await qqFetch('/user/vip');
+          const vipInfo = parseQqVipStatus(vipResp.json);
+          parsed.user.isVip = vipInfo.isVip;
+          parsed.user.vipLabel = vipInfo.vipLabel;
+        } catch {
+          parsed.user.isVip = null;
+          parsed.user.vipLabel = '';
+        }
+      }
+      return parsed;
     } catch {
       return { loggedIn: false, user: null };
     }
   }
   if (subpath === '/qr/start' && method === 'POST') {
+    if (qqPendingQrKey) {
+      await qqFetch('/login/qr/cancel', { query: { key: qqPendingQrKey } }).catch(() => {});
+      qqPendingQrKey = '';
+    }
     const channel = String(body.channel || 'qq');
     const kResp = await qqFetch('/login/qr/key', { query: { channel } });
     const kData = kResp.json?.data || kResp.json;
@@ -704,7 +894,9 @@ async function handleQq(subpath, method, query, body) {
     const cData = cResp.json?.data || cResp.json;
     const qrImg = String(cData?.qrimg || cData?.qrImg || cData?.base64 || cData?.image || cData?.url || '');
     if (!qrImg) throw new Error(cData?.message || '生成 QQ 音乐二维码失败');
-    return { key: String(cData?.key || key), qrImg };
+    const finalKey = String(cData?.key || key);
+    qqPendingQrKey = finalKey;
+    return { key: finalKey, qrImg };
   }
   if (subpath === '/qr/check' && method === 'GET') {
     const key = query.get('key') || '';
@@ -713,14 +905,24 @@ async function handleQq(subpath, method, query, body) {
     const state = String(d?.state || d?.status || '');
     const code = Number(d?.code);
     if (state === 'confirmed' || state === 'success' || state === 'authorized' || code === 803 || d?.loggedIn === true) {
+      const token = extractQqSessionToken(resp);
+      if (token) saveQqSessionToken(token);
+      if (qqPendingQrKey === key) qqPendingQrKey = '';
       return { status: 'confirmed', message: '登录成功' };
     }
-    if (state === 'expired' || code === 800) return { status: 'expired', message: '二维码已过期，请刷新' };
+    if (state === 'expired' || code === 800) {
+      if (qqPendingQrKey === key) qqPendingQrKey = '';
+      return { status: 'expired', message: '二维码已过期，请刷新' };
+    }
     if (state === 'scanned' || code === 802) return { status: 'scanned', message: '已扫码，请在手机上确认' };
     return { status: 'waiting', message: String(d?.message || '请使用手机扫码') };
   }
   if (subpath === '/logout' && method === 'POST') {
-    await qqFetch('/logout').catch(() => {});
+    qqPendingQrKey = '';
+    if (qqSessionState.token) {
+      await qqFetch('/logout').catch(() => {});
+      saveQqSessionToken('');
+    }
     return { ok: true };
   }
   if (subpath === '/search' && method === 'GET') {
@@ -739,19 +941,22 @@ async function handleQq(subpath, method, query, body) {
     return { tracks: await qqAnonymousSearch(q, limit) };
   }
   if (subpath === '/playlists' && method === 'GET') {
-    const playlists = [{ id: '__liked__', name: '我喜欢', coverUrl: '', trackCount: 0, meta: { liked: true } }];
+    if (!qqSessionState.token) return { playlists: [] };
     const resp = await qqFetch('/user/playlist');
+    if (resp.status === 401) return { playlists: [] };
+    const playlists = [{ id: '__liked__', name: '我喜欢', coverUrl: '', trackCount: 0, meta: { liked: true } }];
     const list = resp.json?.playlist || resp.json?.data?.playlist || resp.json?.items;
     if (Array.isArray(list)) {
       for (const p of list) {
-        const id = String(p.tid || p.disstid || p.id || '');
+        const id = String(p.tid || p.dissid || p.disstid || p.id || p.dirId || p.dirid || '');
         if (!id) continue;
+        const dirid = String(p.dirId ?? p.dirid ?? '');
         playlists.push({
           id,
-          name: String(p.title || p.dissname || p.name || '未命名歌单'),
-          coverUrl: String(p.cover || p.imgurl || p.logo || ''),
-          trackCount: Number(p.song_cnt ?? p.songnum ?? p.trackCount ?? 0),
-          meta: {},
+          name: String(p.dirName || p.diss_name || p.title || p.dissname || p.name || '未命名歌单'),
+          coverUrl: String(p.bigpicUrl || p.picUrl || p.picurl || p.coverUrl || p.cover || p.imgurl || p.logo || ''),
+          trackCount: Number(p.songNum ?? p.song_cnt ?? p.songnum ?? p.trackCount ?? 0),
+          meta: { source: dirid },
         });
       }
     }
@@ -759,16 +964,19 @@ async function handleQq(subpath, method, query, body) {
   }
   if (subpath === '/playlist/tracks' && method === 'GET') {
     const id = query.get('id') || '';
+    const dirid = query.get('source') || '';
     if (id === '__liked__') {
-      const resp = await qqFetch('/user/liked-songs', { query: { limit: 200, offset: 0 } });
-      const list = resp.json?.items || resp.json?.songs || resp.json?.data?.songs || [];
+      const resp = await qqFetch('/user/liked-songs', { query: { limit: 100, offset: 0 } });
+      const list = resp.json?.songs || resp.json?.items || resp.json?.data?.songs || [];
       return { tracks: (Array.isArray(list) ? list : []).map(normalizeQqTrack).filter(Boolean) };
     }
-    let resp = await qqFetch('/user/playlist-detail', { query: { id, limit: 200, offset: 0 } }).catch(() => null);
-    let list = resp?.json?.songlist || resp?.json?.items || resp?.json?.data?.songlist || resp?.json?.cdlist?.[0]?.songlist;
+    const detailQuery = { tid: id, limit: 100, offset: 0 };
+    if (/^\d+$/.test(dirid)) detailQuery.dirid = dirid;
+    let resp = await qqFetch('/user/playlist-detail', { query: detailQuery }).catch(() => null);
+    let list = resp?.json?.songs || resp?.json?.songlist || resp?.json?.items || resp?.json?.data?.songlist || resp?.json?.cdlist?.[0]?.songlist;
     if (!Array.isArray(list) || !list.length) {
       resp = await qqFetch('/getSongListDetail', { query: { disstid: id } }).catch(() => null);
-      list = resp?.json?.response?.cdlist?.[0]?.songlist || resp?.json?.cdlist?.[0]?.songlist || [];
+      list = resp?.json?.response?.cdlist?.[0]?.songlist || resp?.json?.cdlist?.[0]?.songlist || resp?.json?.songlist || [];
     }
     return { tracks: (Array.isArray(list) ? list : []).map(normalizeQqTrack).filter(Boolean) };
   }
@@ -823,10 +1031,26 @@ function getNeteaseApi() {
   return neteaseApi;
 }
 
+const SET_COOKIE_ATTRS = new Set(['max-age', 'expires', 'path', 'domain', 'samesite', 'secure', 'httponly', 'priority', 'version']);
+
+function cleanNeteaseCookie(rawCookie) {
+  const entries = Array.isArray(rawCookie)
+    ? rawCookie.map((c) => String(c).split(';')[0])
+    : String(rawCookie || '').split(';');
+  const map = new Map();
+  for (const raw of entries) {
+    const idx = raw.indexOf('=');
+    if (idx <= 0) continue;
+    const k = raw.slice(0, idx).trim();
+    const v = raw.slice(idx + 1).trim();
+    if (!k || SET_COOKIE_ATTRS.has(k.toLowerCase())) continue;
+    map.set(k, v);
+  }
+  return Array.from(map.entries(), ([k, v]) => `${k}=${v}`).join('; ');
+}
+
 function saveNeteaseCookie(rawCookie, uid) {
-  const cookie = Array.isArray(rawCookie)
-    ? rawCookie.map((c) => String(c).split(';')[0]).filter(Boolean).join('; ')
-    : String(rawCookie || '');
+  const cookie = cleanNeteaseCookie(rawCookie);
   if (cookie) neteaseSession.cookie = cookie;
   if (uid) neteaseSession.uid = String(uid);
   writeJsonFile(NETEASE_SESSION_FILE, neteaseSession);
@@ -845,6 +1069,7 @@ function normalizeNeteaseTrack(s) {
   const artists = (s.ar || s.artists || []).map((a) => a.name).filter(Boolean).join(' / ');
   const album = s.al?.name || s.album?.name || '';
   const coverRaw = s.al?.picUrl || s.album?.picUrl || '';
+  const fee = Number(s.fee ?? 0);
   return {
     id: makeTrackId('netease', remoteId),
     source: 'netease',
@@ -854,6 +1079,8 @@ function normalizeNeteaseTrack(s) {
     duration: Number(s.dt || s.duration || 0) / 1000,
     cover_url: String(coverRaw).replace(/^http:\/\//, 'https://'),
     has_lyrics: true,
+    vip: fee === 1,
+    paid: fee === 4,
     meta: { remoteId },
   };
 }
@@ -863,15 +1090,19 @@ async function handleNetease(subpath, method, query, body) {
     if (!neteaseSession.cookie) return { loggedIn: false, user: null };
     const res = await callNetease('login_status', { timestamp: Date.now() });
     const profile = res?.body?.data?.profile;
-    const uid = profile?.userId || res?.body?.data?.account?.id || '';
-    if (!uid) return { loggedIn: false, user: null };
+    const account = res?.body?.data?.account;
+    const uid = profile?.userId || (!account?.anonimousUser ? account?.id : '') || '';
+    if (!uid || !profile) return { loggedIn: false, user: null };
     if (String(uid) !== neteaseSession.uid) saveNeteaseCookie('', uid);
+    const isVip = Number(profile?.vipType || 0) > 0 || Number(account?.vipType || 0) > 0;
     return {
       loggedIn: true,
       user: {
         id: String(uid),
         nickname: String(profile?.nickname || '网易云用户'),
         avatarUrl: String(profile?.avatarUrl || '').replace(/^http:\/\//, 'https://'),
+        isVip,
+        vipLabel: isVip ? 'VIP' : '',
       },
     };
   }
@@ -891,7 +1122,7 @@ async function handleNetease(subpath, method, query, body) {
     if (code === 801) return { status: 'waiting', message: '等待扫码…' };
     if (code === 802) return { status: 'scanned', message: '已扫码，请在手机上确认' };
     if (code === 803) {
-      const ck = res?.body?.cookie || res?.cookie || '';
+      const ck = (Array.isArray(res?.cookie) && res.cookie.length) ? res.cookie : (res?.body?.cookie || '');
       if (ck) saveNeteaseCookie(ck, '');
       return { status: 'confirmed', message: '登录成功' };
     }
@@ -1060,8 +1291,23 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-server.listen(ARGS.port, '127.0.0.1', () => {
-  const addr = server.address();
-  const actual = addr && typeof addr === 'object' ? addr.port : ARGS.port;
-  console.log(`[yoyo-music-bridge] listening on http://127.0.0.1:${actual}`);
-});
+if (require.main === module) {
+  server.listen(ARGS.port, '127.0.0.1', () => {
+    const addr = server.address();
+    const actual = addr && typeof addr === 'object' ? addr.port : ARGS.port;
+    console.log(`[yoyo-music-bridge] listening on http://127.0.0.1:${actual}`);
+  });
+}
+
+module.exports = {
+  extractQqSessionToken,
+  parseQqLoginStatus,
+  parseQqVipStatus,
+  normalizeQqTrack,
+  normalizeNeteaseTrack,
+  normalizeKugouTrack,
+  cleanNeteaseCookie,
+  formatBodianLyrics,
+  ensureKugouDeviceCookies,
+  normalizeBodianQrStatus,
+};

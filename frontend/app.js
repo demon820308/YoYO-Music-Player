@@ -59,6 +59,8 @@ const state = {
   onlineProvider: "kugou",
   onlineTracks: [],
   onlinePlaylists: [],
+  activePlaylistId: "",
+  onlineLoadingText: "",
   onlineStatus: {},
   qrChannel: "qq",
   lxStatus: { activeId: "", activeScript: null, scripts: [] },
@@ -73,6 +75,8 @@ let qrPollTimer = 0;
 let qrSessionId = 0;
 let searchDebounceTimer = 0;
 let alignPollTimer = 0;
+let onlinePlaylistSeq = 0;
+let onlineTrackLoadSeq = 0;
 
 const subscribers = new Set();
 let audioCtx = null;
@@ -539,6 +543,47 @@ function clearQueue() {
   notifySubscribers();
 }
 
+function playTrackNext(track) {
+  if (!track) return;
+  if (!state.selectedTrackId) {
+    void selectTrack(track.id, true, [track]);
+    return;
+  }
+  if (track.id === state.selectedTrackId) {
+    showToast("当前正在播放此曲目");
+    return;
+  }
+  const cur = currentTrack();
+  const base = state.queue.length ? state.queue.slice() : (cur ? [cur] : []);
+  const filtered = base.filter((t) => t.id !== track.id);
+  const curIdx = filtered.findIndex((t) => t.id === state.selectedTrackId);
+  const insertAt = curIdx >= 0 ? curIdx + 1 : 0;
+  filtered.splice(insertAt, 0, track);
+  state.queue = filtered;
+  state.queueCleared = false;
+  notifySubscribers();
+  showToast(`已设为下一首播放：${track.title}`);
+}
+
+function enqueueTrack(track) {
+  if (!track) return;
+  if (!state.selectedTrackId) {
+    void selectTrack(track.id, true, [track]);
+    return;
+  }
+  const cur = currentTrack();
+  const base = state.queue.length ? state.queue.slice() : (cur ? [cur] : []);
+  if (base.some((t) => t.id === track.id)) {
+    showToast("该曲目已在播放队列中");
+    return;
+  }
+  base.push(track);
+  state.queue = base;
+  state.queueCleared = false;
+  notifySubscribers();
+  showToast(`已添加到播放队列：${track.title}`);
+}
+
 function togglePlay() {
   ensureAnalyser();
   if (!state.selectedTrackId) {
@@ -628,6 +673,7 @@ async function toggleLike(trackId = state.selectedTrackId) {
 }
 
 function setDrawerOpen(open) {
+  closeContextMenu();
   state.drawerOpen = Boolean(open);
   drawer.classList.toggle("open", state.drawerOpen);
   drawer.setAttribute("aria-hidden", String(!state.drawerOpen));
@@ -794,6 +840,32 @@ function applyLibraryState(data) {
   notifySubscribers();
 }
 
+async function removeFolder(folder) {
+  try {
+    const data = await apiJson("/api/library/folders/remove", {
+      method: "POST",
+      body: JSON.stringify({ path: folder }),
+    });
+    applyLibraryState(data);
+    showToast("已移除文件夹");
+  } catch (err) {
+    showToast(`移除失败：${err.message}`);
+  }
+}
+
+async function rescanLibrary() {
+  await withBusy($("btn-rescan"), async () => {
+    showToast("正在重新扫描曲库…");
+    try {
+      const data = await apiJson("/api/library/rescan", { method: "POST" });
+      applyLibraryState(data);
+      showToast("曲库已刷新");
+    } catch (err) {
+      showToast(`刷新失败：${err.message}`, true);
+    }
+  });
+}
+
 function renderFolders() {
   folderChipsEl.innerHTML = "";
   for (const folder of state.folders) {
@@ -807,17 +879,11 @@ function renderFolders() {
     rm.type = "button";
     rm.textContent = "×";
     rm.title = "移除文件夹";
-    rm.addEventListener("click", async () => {
-      try {
-        const data = await apiJson("/api/library/folders/remove", {
-          method: "POST",
-          body: JSON.stringify({ path: folder }),
-        });
-        applyLibraryState(data);
-        showToast("已移除文件夹");
-      } catch (err) {
-        showToast(`移除失败：${err.message}`);
-      }
+    rm.addEventListener("click", () => void removeFolder(folder));
+    chip.addEventListener("contextmenu", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      openFolderContextMenu(e.clientX, e.clientY, folder);
     });
     chip.append(label, rm);
     folderChipsEl.appendChild(chip);
@@ -833,11 +899,22 @@ function renderTracks() {
   }
   trackListEl.innerHTML = "";
 
+  if (state.activeTab === "online" && state.onlineLoadingText) {
+    const loading = document.createElement("div");
+    loading.className = "list-loading";
+    loading.textContent = state.onlineLoadingText;
+    trackListEl.appendChild(loading);
+    return;
+  }
+
   if (!list.length) {
     const empty = document.createElement("div");
     empty.className = "empty-state";
     if (state.activeTab === "online") {
-      empty.textContent = `在上方搜索「${PROVIDER_LABELS[state.onlineProvider]}」歌曲，或扫码登录后打开「我的歌单」`;
+      const provSt = state.onlineStatus[state.onlineProvider];
+      empty.textContent = provSt?.loggedIn
+        ? `在上方搜索「${PROVIDER_LABELS[state.onlineProvider]}」歌曲，或点击上方歌单收听`
+        : `在上方搜索「${PROVIDER_LABELS[state.onlineProvider]}」歌曲，或扫码登录后打开「我的歌单」`;
     } else {
       empty.textContent = state.tracks.length
         ? "没有匹配的歌曲"
@@ -857,6 +934,11 @@ function renderTracks() {
     row.addEventListener("click", () => {
       void selectTrack(t.id, true, list);
       if (state.activeTab !== "online") setDrawerOpen(false);
+    });
+    row.addEventListener("contextmenu", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      openTrackContextMenu(e.clientX, e.clientY, t, list);
     });
 
     const stEl = document.createElement("span");
@@ -893,7 +975,27 @@ function renderTracks() {
     dur.className = "track-dur";
     dur.textContent = fmtDur(t.duration);
 
-    row.append(stEl, img, meta, badge, dur);
+    row.append(stEl, img, meta);
+
+    if (t.paid || t.vip) {
+      const vipEl = document.createElement("span");
+      const provSt = state.onlineStatus[t.source];
+      const userIsVip = Boolean(provSt?.loggedIn && provSt.user?.isVip === true);
+      if (t.paid) {
+        vipEl.className = "track-vip-badge is-locked";
+        vipEl.textContent = "付费";
+        vipEl.title = "付费数字专辑/单曲，需单独购买后方可完整播放";
+      } else {
+        vipEl.className = `track-vip-badge ${userIsVip ? "is-unlocked" : "is-locked"}`;
+        vipEl.textContent = "VIP";
+        vipEl.title = userIsVip
+          ? "VIP 歌曲（当前账号为会员，可正常播放）"
+          : "VIP 歌曲（当前账号非会员，可能无法完整播放或仅支持试听）";
+      }
+      row.appendChild(vipEl);
+    }
+
+    row.append(badge, dur);
 
     if (t.source === "lxmusic") {
       const dl = document.createElement("button");
@@ -1165,17 +1267,36 @@ function updateOnlineAccountUI() {
   }
   const st = state.onlineStatus[state.onlineProvider];
   const label = $("online-account-label");
+  const vipBadge = $("online-vip-badge");
+  const loginBtn = $("btn-online-login");
+  const plBtn = $("btn-online-playlists");
   const logoutBtn = $("btn-online-logout");
   if (st?.loggedIn) {
     label.textContent = `${PROVIDER_LABELS[state.onlineProvider]}：${st.user?.nickname || "已登录"}`;
+    const isVip = st.user?.isVip === true;
+    if (vipBadge) {
+      vipBadge.hidden = !isVip;
+      if (isVip) {
+        const txt = st.user?.vipLabel || "VIP";
+        vipBadge.textContent = txt;
+        vipBadge.title = `${PROVIDER_LABELS[state.onlineProvider]} ${txt} 会员`;
+      }
+    }
+    loginBtn.textContent = "切换账号";
+    loginBtn.classList.remove("primary");
+    plBtn.classList.add("primary");
     logoutBtn.hidden = false;
   } else {
     label.textContent = `${PROVIDER_LABELS[state.onlineProvider]}：未登录`;
+    if (vipBadge) vipBadge.hidden = true;
+    loginBtn.textContent = "扫码登录";
+    loginBtn.classList.add("primary");
+    plBtn.classList.remove("primary");
     logoutBtn.hidden = true;
   }
 }
 
-async function refreshOnlineStatus(provider = state.onlineProvider) {
+async function refreshOnlineStatus(provider = state.onlineProvider, { autoLoadPlaylists = true } = {}) {
   if (provider === "lxmusic") {
     try {
       const res = await apiJson("/api/online/lxmusic/status");
@@ -1193,6 +1314,18 @@ async function refreshOnlineStatus(provider = state.onlineProvider) {
     state.onlineStatus[provider] = { loggedIn: false, error: err.message };
   }
   updateOnlineAccountUI();
+  if (state.activeTab === "online" && provider === state.onlineProvider) {
+    if (
+      autoLoadPlaylists &&
+      state.onlineStatus[provider]?.loggedIn &&
+      !state.onlinePlaylists.length &&
+      !state.onlineTracks.length
+    ) {
+      void loadOnlinePlaylists({ autoSelectFirst: true, silentEmpty: true });
+    } else {
+      renderTracks();
+    }
+  }
 }
 
 let onlineSearchSeq = 0;
@@ -1201,19 +1334,24 @@ async function runOnlineSearch() {
   const q = $("online-search-input").value.trim();
   if (!q) return;
   const seq = ++onlineSearchSeq;
+  onlineTrackLoadSeq += 1;
   const provider = state.onlineProvider;
   const platform = state.lxPlatform;
   const btn = $("btn-online-search");
+  state.activePlaylistId = "";
+  $("online-playlists").querySelectorAll(".folder-chip.active").forEach((c) => c.classList.remove("active"));
   await withBusy(btn, async () => {
     const platLabels = { wy: "网易云", tx: "QQ", kg: "酷狗", kw: "酷我" };
     const label = provider === "lxmusic" ? (platLabels[platform] || PROVIDER_LABELS[provider]) : PROVIDER_LABELS[provider];
-    showToast(`正在搜索 ${label}…`);
+    state.onlineLoadingText = `正在搜索 ${label}…`;
+    renderTracks();
     try {
       const platQs = provider === "lxmusic" ? `&platform=${encodeURIComponent(platform)}` : "";
       const res = await apiJson(
         `/api/online/${provider}/search?q=${encodeURIComponent(q)}&limit=30${platQs}`
       );
       if (seq !== onlineSearchSeq) return;
+      state.onlineLoadingText = "";
       const likedIds = new Set(state.tracks.filter((t) => t.liked).map((t) => t.id));
       state.onlineTracks = (Array.isArray(res.tracks) ? res.tracks : []).map((t) => ({
         ...t,
@@ -1223,51 +1361,117 @@ async function runOnlineSearch() {
       if (!state.onlineTracks.length) showToast("未找到匹配歌曲");
     } catch (err) {
       if (seq !== onlineSearchSeq) return;
+      state.onlineLoadingText = "";
+      renderTracks();
       showToast(`搜索失败：${err.message}`, true);
     }
   });
 }
 
-async function loadOnlinePlaylists() {
-  const wrap = $("online-playlists");
-  wrap.innerHTML = "";
+async function selectOnlinePlaylist(pl, provider = state.onlineProvider) {
+  const seq = ++onlineTrackLoadSeq;
+  state.activePlaylistId = String(pl.id);
   try {
-    const res = await apiJson(`/api/online/${state.onlineProvider}/playlists`);
-    const list = Array.isArray(res.playlists) ? res.playlists : [];
-    state.onlinePlaylists = list;
-    if (!list.length) {
-      showToast("暂无歌单（请先扫码登录）");
-      return;
-    }
-    for (const pl of list) {
-      const chip = document.createElement("div");
-      chip.className = "folder-chip";
-      chip.style.cursor = "pointer";
-      const label = document.createElement("span");
-      label.textContent = pl.trackCount ? `${pl.name} (${pl.trackCount})` : pl.name;
-      chip.appendChild(label);
-      chip.addEventListener("click", async () => {
-        showToast(`正在加载「${pl.name}」…`);
-        try {
-          const src = pl.meta?.source ?? "";
-          const tr = await apiJson(
-            `/api/online/${state.onlineProvider}/playlist/tracks?id=${encodeURIComponent(pl.id)}&source=${encodeURIComponent(src)}`
-          );
-          const likedIds = new Set(state.tracks.filter((t) => t.liked).map((t) => t.id));
-          state.onlineTracks = (Array.isArray(tr.tracks) ? tr.tracks : []).map((t) => ({
-            ...t,
-            liked: likedIds.has(t.id),
-          }));
-          renderTracks();
-        } catch (err) {
-          showToast(`加载歌单失败：${err.message}`);
-        }
-      });
-      wrap.appendChild(chip);
-    }
+    localStorage.setItem(`yoyo_last_playlist_${provider}`, String(pl.id));
+  } catch {}
+  const wrap = $("online-playlists");
+  wrap.querySelectorAll(".folder-chip").forEach((c) => {
+    const isThis = c.dataset.playlistId === String(pl.id);
+    c.classList.toggle("active", isThis);
+    c.classList.toggle("is-loading", isThis);
+  });
+  state.onlineLoadingText = `正在加载「${pl.name}」…`;
+  renderTracks();
+  try {
+    const src = pl.meta?.source ?? "";
+    const tr = await apiJson(
+      `/api/online/${provider}/playlist/tracks?id=${encodeURIComponent(pl.id)}&source=${encodeURIComponent(src)}`
+    );
+    if (seq !== onlineTrackLoadSeq || provider !== state.onlineProvider) return;
+    state.onlineLoadingText = "";
+    const likedIds = new Set(state.tracks.filter((t) => t.liked).map((t) => t.id));
+    state.onlineTracks = (Array.isArray(tr.tracks) ? tr.tracks : []).map((t) => ({
+      ...t,
+      liked: likedIds.has(t.id),
+    }));
+    renderTracks();
   } catch (err) {
-    showToast(`获取歌单失败：${err.message}`);
+    if (seq !== onlineTrackLoadSeq || provider !== state.onlineProvider) return;
+    state.onlineLoadingText = "";
+    renderTracks();
+    showToast(`加载歌单失败：${err.message}`, true);
+  } finally {
+    if (seq === onlineTrackLoadSeq) {
+      wrap.querySelectorAll(".folder-chip.is-loading").forEach((c) => c.classList.remove("is-loading"));
+    }
   }
+}
+
+async function loadOnlinePlaylists({ autoSelectFirst = false, silentEmpty = false } = {}) {
+  const provider = state.onlineProvider;
+  if (provider === "lxmusic") return;
+  const btn = $("btn-online-playlists");
+  const wrap = $("online-playlists");
+  if (btn && btn.disabled) return;
+  const seq = ++onlinePlaylistSeq;
+  await withBusy(btn, async () => {
+    const origText = btn ? btn.textContent : "我的歌单";
+    if (btn) {
+      btn.classList.add("is-loading");
+      btn.textContent = "加载中…";
+    }
+    if (!state.onlineTracks.length) {
+      state.onlineLoadingText = `正在加载「${PROVIDER_LABELS[provider]}」歌单…`;
+      renderTracks();
+    }
+    try {
+      const res = await apiJson(`/api/online/${provider}/playlists`);
+      if (seq !== onlinePlaylistSeq || provider !== state.onlineProvider) return;
+      const list = Array.isArray(res.playlists) ? res.playlists : [];
+      state.onlinePlaylists = list;
+      wrap.innerHTML = "";
+      if (!list.length) {
+        state.onlineLoadingText = "";
+        renderTracks();
+        if (!silentEmpty) showToast("暂无歌单（请先扫码登录）");
+        return;
+      }
+      for (const pl of list) {
+        const chip = document.createElement("div");
+        chip.className = "folder-chip clickable";
+        chip.dataset.playlistId = String(pl.id);
+        if (String(pl.id) === state.activePlaylistId) chip.classList.add("active");
+        const label = document.createElement("span");
+        label.textContent = pl.trackCount ? `${pl.name} (${pl.trackCount})` : pl.name;
+        chip.appendChild(label);
+        chip.addEventListener("click", () => void selectOnlinePlaylist(pl, provider));
+        wrap.appendChild(chip);
+      }
+      if (autoSelectFirst) {
+        let savedId = "";
+        try {
+          savedId = localStorage.getItem(`yoyo_last_playlist_${provider}`) || "";
+        } catch {}
+        const target = list.find((p) => String(p.id) === savedId) || list[0];
+        if (target) {
+          void selectOnlinePlaylist(target, provider);
+          return;
+        }
+      }
+      state.onlineLoadingText = "";
+      renderTracks();
+    } catch (err) {
+      if (seq !== onlinePlaylistSeq || provider !== state.onlineProvider) return;
+      state.onlineLoadingText = "";
+      renderTracks();
+      if (!silentEmpty) showToast(`获取歌单失败：${err.message}`, true);
+    } finally {
+      if (btn) {
+        btn.classList.remove("is-loading");
+        btn.textContent = origText;
+      }
+    }
+  });
 }
 
 function stopQrLogin() {
@@ -1283,14 +1487,32 @@ async function startQrLogin() {
   qrPollTimer = 0;
   const provider = state.onlineProvider;
   const modal = $("qr-modal");
+  const frameEl = $("qr-frame");
   const img = $("qr-img");
   const placeholder = $("qr-placeholder");
+  const overlay = $("qr-overlay");
+  const overlayText = $("qr-overlay-text");
+  const overlayRefresh = $("btn-qr-overlay-refresh");
   const statusEl = $("qr-status");
+  const setOverlay = (text, showRefresh = false) => {
+    if (!overlay) return;
+    if (!text) {
+      overlay.hidden = true;
+      return;
+    }
+    overlayText.textContent = text;
+    if (overlayRefresh) overlayRefresh.hidden = !showRefresh;
+    overlay.hidden = false;
+  };
   const showPlaceholder = () => {
     img.hidden = true;
     img.removeAttribute("src");
     placeholder.hidden = false;
+    setOverlay("");
   };
+  if (frameEl) {
+    frameEl.dataset.channel = provider === "qq" ? state.qrChannel : provider;
+  }
   $("qr-title").textContent = `${PROVIDER_LABELS[provider]} 扫码登录`;
   $("qr-channels").hidden = provider !== "qq";
   img.onload = () => {
@@ -1330,15 +1552,23 @@ async function startQrLogin() {
         const chk = await apiJson(`/api/online/${provider}/qr/check?key=${encodeURIComponent(res.key)}`);
         if (session !== qrSessionId) return;
         statusEl.textContent = chk.message || "等待扫码…";
+        if (chk.status === "scanned") {
+          setOverlay("已扫码，请在手机上确认", false);
+        } else if (chk.status === "waiting") {
+          setOverlay("");
+        }
         if (chk.status === "confirmed") {
           stopQrLogin();
           showToast(`${PROVIDER_LABELS[provider]} 登录成功`);
-          await refreshOnlineStatus(provider);
-          void loadOnlinePlaylists();
+          state.onlinePlaylists = [];
+          state.onlineTracks = [];
+          await refreshOnlineStatus(provider, { autoLoadPlaylists: false });
+          void loadOnlinePlaylists({ autoSelectFirst: true });
           return;
         }
         if (chk.status === "expired") {
           qrPollTimer = 0;
+          setOverlay("二维码已过期", true);
           return;
         }
       } catch {}
@@ -1389,9 +1619,13 @@ function bindUI() {
       document.querySelectorAll(".provider-btn").forEach((b) => b.classList.remove("active"));
       btn.classList.add("active");
       onlineSearchSeq++;
+      onlinePlaylistSeq++;
+      onlineTrackLoadSeq++;
       state.onlineProvider = btn.dataset.provider || "kugou";
       state.onlineTracks = [];
       state.onlinePlaylists = [];
+      state.activePlaylistId = "";
+      state.onlineLoadingText = "";
       $("online-playlists").innerHTML = "";
       void refreshOnlineStatus();
       renderTracks();
@@ -1735,13 +1969,21 @@ function bindUI() {
     showToast("已恢复默认下载目录");
   });
   $("btn-online-login").addEventListener("click", () => void startQrLogin());
-  $("btn-online-playlists").addEventListener("click", () => void loadOnlinePlaylists());
+  $("btn-online-playlists").addEventListener("click", () =>
+    void loadOnlinePlaylists({ autoSelectFirst: !state.onlineTracks.length })
+  );
   $("btn-online-logout").addEventListener("click", async () => {
     try {
       await apiJson(`/api/online/${state.onlineProvider}/logout`, { method: "POST" });
+      onlinePlaylistSeq++;
+      onlineTrackLoadSeq++;
       state.onlinePlaylists = [];
+      state.onlineTracks = [];
+      state.activePlaylistId = "";
+      state.onlineLoadingText = "";
       $("online-playlists").innerHTML = "";
-      await refreshOnlineStatus();
+      await refreshOnlineStatus(state.onlineProvider, { autoLoadPlaylists: false });
+      renderTracks();
       showToast("已退出登录");
     } catch (err) {
       showToast(`退出失败：${err.message}`);
@@ -1749,6 +1991,8 @@ function bindUI() {
   });
   $("btn-qr-close").addEventListener("click", stopQrLogin);
   $("btn-qr-refresh").addEventListener("click", () => void startQrLogin());
+  const overlayRefreshBtn = $("btn-qr-overlay-refresh");
+  if (overlayRefreshBtn) overlayRefreshBtn.addEventListener("click", () => void startQrLogin());
   $("qr-modal").addEventListener("click", (e) => {
     if (e.target === $("qr-modal")) stopQrLogin();
   });
@@ -1805,18 +2049,7 @@ function bindUI() {
     }
   });
 
-  $("btn-rescan").addEventListener("click", async () => {
-    await withBusy($("btn-rescan"), async () => {
-      showToast("正在重新扫描曲库…");
-      try {
-        const data = await apiJson("/api/library/rescan", { method: "POST" });
-        applyLibraryState(data);
-        showToast("曲库已刷新");
-      } catch (err) {
-        showToast(`刷新失败：${err.message}`, true);
-      }
-    });
-  });
+  $("btn-rescan").addEventListener("click", () => void rescanLibrary());
 
   const runNavSearch = async () => {
     const q = $("nav-search-input").value.trim();
@@ -1877,6 +2110,10 @@ function bindUI() {
 
   window.addEventListener("keydown", (e) => {
     if (e.key !== "Escape") return;
+    if (isContextMenuOpen()) {
+      closeContextMenu();
+      return;
+    }
     if (!$("qr-modal").hidden) {
       stopQrLogin();
       return;
@@ -1990,6 +2227,21 @@ function bindUI() {
   }
 }
 
+let islandSupported = false;
+
+function openIslandMode() {
+  const invoke = window.__TAURI__?.core?.invoke;
+  if (!invoke || !islandSupported) return;
+  emitIslandState(true);
+  let pin = true;
+  try {
+    pin = localStorage.getItem("yoyo.island.pin") !== "0";
+  } catch {}
+  void invoke("open_island", { alwaysOnTop: pin }).catch((err) => {
+    showToast(`灵动岛启动失败：${err}`);
+  });
+}
+
 function bindWindowControls() {
   const getWin = () => window.__TAURI__?.window?.getCurrentWindow?.();
   const invoke = window.__TAURI__?.core?.invoke;
@@ -1999,19 +2251,13 @@ function bindWindowControls() {
   if (islandBtn && invoke) {
     void invoke("is_island_supported")
       .then((ok) => {
-        if (!ok) islandBtn.hidden = true;
+        islandSupported = Boolean(ok);
+        if (!islandSupported) islandBtn.hidden = true;
       })
-      .catch(() => {});
-    islandBtn.addEventListener("click", () => {
-      emitIslandState(true);
-      let pin = true;
-      try {
-        pin = localStorage.getItem("yoyo.island.pin") !== "0";
-      } catch {}
-      void invoke("open_island", { alwaysOnTop: pin }).catch((err) => {
-        showToast(`灵动岛启动失败：${err}`);
+      .catch(() => {
+        islandSupported = false;
       });
-    });
+    islandBtn.addEventListener("click", openIslandMode);
   }
 
   if (listen) {
@@ -2199,6 +2445,487 @@ function bindAudioTools() {
   }
 }
 
+const VISUALIZER_MODES = [
+  { mode: "tune", label: "调谐", sub: "Tune" },
+  { mode: "sonnet", label: "商籁", sub: "Sonnet" },
+  { mode: "tempera", label: "凝彩", sub: "Tempera" },
+  { mode: "lumiere", label: "绘光", sub: "Lumiere" },
+  { mode: "hanabi", label: "花火", sub: "Hanabi" },
+  { mode: "machi", label: "町景", sub: "Machi" },
+  { mode: "nebbia", label: "雾笺", sub: "Nebbia" },
+  { mode: "classic", label: "流光", sub: "Luminous" },
+  { mode: "cadenza", label: "心象", sub: "Mindscape" },
+  { mode: "partita", label: "云阶", sub: "Partita" },
+  { mode: "fume", label: "浮名", sub: "Fume" },
+  { mode: "tilt", label: "倾诉", sub: "Tilt" },
+  { mode: "claddagh", label: "回环", sub: "Claddagh" },
+  { mode: "monet", label: "莫奈", sub: "Monet" },
+  { mode: "pendolo", label: "擒纵", sub: "Pendolo" },
+  { mode: "cappella", label: "群唱", sub: "Cappella" },
+  { mode: "diorama", label: "镜台", sub: "Diorama" },
+  { mode: "metaphor", label: "隐喻", sub: "Metaphor" },
+  { mode: "still", label: "静止", sub: "Still" },
+];
+
+const LOOP_MODE_LABELS = {
+  all: "列表循环",
+  one: "单曲循环",
+  shuffle: "随机播放",
+};
+
+const ctxMenuEl = $("context-menu");
+const ctxSubmenuEl = $("context-submenu");
+let ctxActiveSubBtn = null;
+
+function isContextMenuOpen() {
+  return Boolean(ctxMenuEl && !ctxMenuEl.hidden);
+}
+
+function closeContextSubmenu() {
+  if (ctxSubmenuEl) {
+    ctxSubmenuEl.hidden = true;
+    ctxSubmenuEl.innerHTML = "";
+  }
+  if (ctxActiveSubBtn) {
+    ctxActiveSubBtn.classList.remove("is-open");
+    ctxActiveSubBtn = null;
+  }
+}
+
+function closeContextMenu() {
+  closeContextSubmenu();
+  if (ctxMenuEl) {
+    ctxMenuEl.hidden = true;
+    ctxMenuEl.innerHTML = "";
+  }
+}
+
+function isEditableOrSelectedTarget(target, win = window) {
+  if (target instanceof Element) {
+    if (target.closest("input, textarea, select, [contenteditable='true'], [contenteditable='']")) {
+      return true;
+    }
+  }
+  try {
+    const sel = win?.getSelection?.();
+    if (sel && String(sel).trim().length > 0) return true;
+  } catch {}
+  return false;
+}
+
+function positionMenuEl(el, x, y, anchorRect = null) {
+  const pad = 8;
+  el.style.left = "0px";
+  el.style.top = "0px";
+  el.hidden = false;
+  const rect = el.getBoundingClientRect();
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+  let left = x;
+  let top = y;
+  if (anchorRect) {
+    if (left + rect.width + pad > vw) {
+      left = Math.max(pad, anchorRect.left - rect.width - 4);
+    }
+    if (top + rect.height + pad > vh) {
+      top = Math.max(pad, vh - rect.height - pad);
+    }
+  } else {
+    if (left + rect.width + pad > vw) left = Math.max(pad, vw - rect.width - pad);
+    if (top + rect.height + pad > vh) top = Math.max(pad, vh - rect.height - pad);
+  }
+  el.style.left = `${Math.round(Math.max(pad, left))}px`;
+  el.style.top = `${Math.round(Math.max(pad, top))}px`;
+}
+
+function buildMenuItems(container, items, isSub = false) {
+  container.innerHTML = "";
+  for (const item of items) {
+    if (!item) continue;
+    if (item.type === "sep") {
+      const sep = document.createElement("div");
+      sep.className = "ctx-sep";
+      sep.setAttribute("role", "separator");
+      container.appendChild(sep);
+      continue;
+    }
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "ctx-item";
+    btn.setAttribute("role", "menuitem");
+    if (item.danger) btn.classList.add("danger");
+    if (item.checked) btn.classList.add("is-active");
+    if (item.disabled) btn.disabled = true;
+
+    const labelEl = document.createElement("span");
+    labelEl.className = "ctx-item-label";
+    labelEl.textContent = item.label;
+    btn.appendChild(labelEl);
+
+    const hintText = item.submenu ? "›" : item.checked ? "✓" : (item.hint || "");
+    if (hintText) {
+      const hintEl = document.createElement("span");
+      hintEl.className = "ctx-item-hint";
+      hintEl.textContent = hintText;
+      btn.appendChild(hintEl);
+    }
+
+    if (Array.isArray(item.submenu) && item.submenu.length && !isSub) {
+      const openSub = () => {
+        if (btn.disabled) return;
+        closeContextSubmenu();
+        ctxActiveSubBtn = btn;
+        btn.classList.add("is-open");
+        buildMenuItems(ctxSubmenuEl, item.submenu, true);
+        const r = btn.getBoundingClientRect();
+        positionMenuEl(ctxSubmenuEl, r.right + 4, r.top - 5, r);
+      };
+      btn.addEventListener("mouseenter", openSub);
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        openSub();
+      });
+      btn._openSubmenu = openSub;
+    } else {
+      if (!isSub) {
+        btn.addEventListener("mouseenter", () => closeContextSubmenu());
+      }
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (btn.disabled) return;
+        closeContextMenu();
+        try {
+          item.onSelect?.();
+        } catch (err) {
+          showToast(`操作失败：${err?.message || err}`, true);
+        }
+      });
+    }
+    container.appendChild(btn);
+  }
+}
+
+function openContextMenu(x, y, items) {
+  if (!ctxMenuEl) return;
+  const cleaned = items.filter((it, idx, arr) => {
+    if (!it) return false;
+    if (it.type !== "sep") return true;
+    if (idx === 0 || idx === arr.length - 1) return false;
+    return arr[idx - 1]?.type !== "sep";
+  });
+  if (!cleaned.length) return;
+  closeContextSubmenu();
+  buildMenuItems(ctxMenuEl, cleaned, false);
+  positionMenuEl(ctxMenuEl, x, y);
+}
+
+async function revealPathInExplorer(filePath) {
+  const invoke = window.__TAURI__?.core?.invoke;
+  if (!invoke) return showToast("仅桌面端支持打开资源管理器");
+  try {
+    await invoke("reveal_in_explorer", { path: filePath });
+  } catch (err) {
+    showToast(`打开失败：${err?.message || err}`, true);
+  }
+}
+
+async function copyTrackText(track) {
+  const text = [track.title, track.artist].filter(Boolean).join(" - ");
+  if (!text) return;
+  try {
+    await navigator.clipboard.writeText(text);
+    showToast(`已复制：${text}`);
+  } catch {
+    showToast("复制失败", true);
+  }
+}
+
+function searchByArtist(track) {
+  const artist = String(track?.artist || "").trim();
+  if (!artist) return showToast("该曲目没有歌手信息");
+  if (state.activeTab === "online") {
+    const input = $("online-search-input");
+    if (input) input.value = artist;
+    void runOnlineSearch();
+    return;
+  }
+  if (state.activeTab === "navidrome") {
+    const input = $("nav-search-input");
+    if (input) input.value = artist;
+    $("btn-nav-search")?.click();
+    return;
+  }
+  const input = $("search-input");
+  if (input) input.value = artist;
+  state.searchQuery = artist;
+  renderTracks();
+}
+
+function getCurrentVisualizerMode() {
+  try {
+    const mode = frame.contentWindow?.__YOYO_VIS_STORE__?.getState?.()?.visualizerMode;
+    if (mode) return mode;
+  } catch {}
+  try {
+    return localStorage.getItem("visualizer_mode") || "classic";
+  } catch {
+    return "classic";
+  }
+}
+
+function setVisualizerMode(mode) {
+  if (!mode) return;
+  const info = VISUALIZER_MODES.find((m) => m.mode === mode);
+  const label = info ? info.label : mode;
+  try {
+    const setter = frame.contentWindow?.__YOYO_VIS_STORE__?.getState?.()?.handleSetVisualizerMode;
+    if (typeof setter === "function") {
+      setter(mode);
+      showToast(`歌词样式：${label}`);
+      return;
+    }
+  } catch {}
+  try {
+    localStorage.setItem("visualizer_mode", mode);
+    frame.contentWindow?.location?.reload();
+    showToast(`歌词样式：${label}`);
+  } catch {
+    showToast("切换歌词样式失败", true);
+  }
+}
+
+function pickRandomVisualizerMode() {
+  const cur = getCurrentVisualizerMode();
+  const pool = VISUALIZER_MODES.filter((m) => m.mode !== cur);
+  const pick = pool[Math.floor(Math.random() * pool.length)] || VISUALIZER_MODES[0];
+  if (pick) setVisualizerMode(pick.mode);
+}
+
+function openTrackContextMenu(x, y, track, list) {
+  const dlState = state.downloads[track.id];
+  const isDownloading = dlState && (dlState.status === "queued" || dlState.status === "downloading");
+  const items = [
+    {
+      label: "立即播放",
+      onSelect: () => {
+        void selectTrack(track.id, true, list);
+        if (state.activeTab !== "online") setDrawerOpen(false);
+      },
+    },
+    {
+      label: "下一首播放",
+      onSelect: () => playTrackNext(track),
+    },
+    {
+      label: "添加到播放队列",
+      onSelect: () => enqueueTrack(track),
+    },
+    { type: "sep" },
+    {
+      label: track.liked ? "取消收藏" : "收藏歌曲",
+      onSelect: () => void toggleLike(track.id),
+    },
+    ...(track.source === "lxmusic"
+      ? [
+          {
+            label: isDownloading ? "正在下载…" : "下载到本地曲库",
+            disabled: Boolean(isDownloading),
+            onSelect: () => void downloadLxTrack(track),
+          },
+        ]
+      : []),
+    { type: "sep" },
+    {
+      label: "复制歌名 - 歌手",
+      onSelect: () => void copyTrackText(track),
+    },
+    ...(track.artist
+      ? [
+          {
+            label: `搜索歌手：${track.artist}`,
+            onSelect: () => searchByArtist(track),
+          },
+        ]
+      : []),
+    ...(track.source === "local" && track.file_path
+      ? [
+          {
+            label: "在资源管理器中显示",
+            onSelect: () => void revealPathInExplorer(track.file_path),
+          },
+        ]
+      : []),
+  ];
+  openContextMenu(x, y, items);
+}
+
+function openFolderContextMenu(x, y, folder) {
+  openContextMenu(x, y, [
+    {
+      label: "在资源管理器中打开",
+      onSelect: () => void revealPathInExplorer(folder),
+    },
+    {
+      label: "重新扫描曲库",
+      onSelect: () => void rescanLibrary(),
+    },
+    { type: "sep" },
+    {
+      label: "移除此文件夹",
+      danger: true,
+      onSelect: () => void removeFolder(folder),
+    },
+  ]);
+}
+
+function openImmersiveContextMenu(x, y) {
+  const curMode = getCurrentVisualizerMode();
+  const isPlaying = Boolean(state.selectedTrackId && !audio.paused && !audio.ended);
+  const styleSubmenu = [
+    {
+      label: "随机切换样式",
+      hint: "↻",
+      onSelect: () => pickRandomVisualizerMode(),
+    },
+    { type: "sep" },
+    ...VISUALIZER_MODES.map((m) => ({
+      label: `${m.label} · ${m.sub}`,
+      checked: m.mode === curMode,
+      onSelect: () => setVisualizerMode(m.mode),
+    })),
+  ];
+
+  const items = [
+    {
+      label: isPlaying ? "暂停" : "播放",
+      onSelect: () => togglePlay(),
+    },
+    {
+      label: "上一首",
+      disabled: !state.queue.length && !state.tracks.length,
+      onSelect: () => stepTrack(-1),
+    },
+    {
+      label: "下一首",
+      disabled: !state.queue.length && !state.tracks.length,
+      onSelect: () => stepTrack(1),
+    },
+    {
+      label: "切换循环模式",
+      hint: LOOP_MODE_LABELS[state.loopMode] || "列表循环",
+      onSelect: () => {
+        cycleLoop();
+        showToast(`播放模式：${LOOP_MODE_LABELS[state.loopMode] || state.loopMode}`);
+      },
+    },
+    { type: "sep" },
+    {
+      label: "切换歌词样式",
+      submenu: styleSubmenu,
+    },
+    { type: "sep" },
+    {
+      label: state.drawerOpen ? "收起曲库" : "打开曲库",
+      onSelect: () => setDrawerOpen(!state.drawerOpen),
+    },
+    ...(islandSupported
+      ? [
+          {
+            label: "切换到灵动岛模式",
+            onSelect: () => openIslandMode(),
+          },
+        ]
+      : []),
+  ];
+  openContextMenu(x, y, items);
+}
+
+function attachImmersiveFrameHooks() {
+  const win = frame.contentWindow;
+  const doc = frame.contentDocument;
+  if (!win || !doc || doc.__yoyoCtxHooked) return;
+  doc.__yoyoCtxHooked = true;
+
+  // Bridge Folia's visualizer zustand store without hardcoding build hashes or minified export names.
+  const storeLink = doc.querySelector('link[rel="modulepreload"][href*="useVisualizerSettingsStore-"]');
+  if (storeLink) {
+    const href = storeLink.getAttribute("href");
+    if (href) {
+      const s = doc.createElement("script");
+      s.type = "module";
+      s.textContent = `import * as m from ${JSON.stringify(href)}; const st = Object.values(m).find(v => typeof v === "function" && typeof v.getState === "function" && typeof v.getState()?.handleSetVisualizerMode === "function"); if (st) window.__YOYO_VIS_STORE__ = st;`;
+      doc.head?.appendChild(s);
+    }
+  }
+
+  doc.addEventListener("pointerdown", () => {
+    if (isContextMenuOpen()) closeContextMenu();
+  });
+
+  doc.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && isContextMenuOpen()) {
+      e.preventDefault();
+      e.stopPropagation();
+      closeContextMenu();
+    }
+  });
+
+  doc.addEventListener("contextmenu", (e) => {
+    if (isEditableOrSelectedTarget(e.target, win)) return;
+    if (e.target instanceof Element && e.target.closest("button, a, [role='dialog'], [role='menu']")) {
+      e.preventDefault();
+      return;
+    }
+    e.preventDefault();
+    const rect = frame.getBoundingClientRect();
+    openImmersiveContextMenu(rect.left + e.clientX, rect.top + e.clientY);
+  });
+}
+
+function bindContextMenu() {
+  document.addEventListener("contextmenu", (e) => {
+    if (isEditableOrSelectedTarget(e.target, window)) return;
+    e.preventDefault();
+  });
+
+  document.addEventListener("pointerdown", (e) => {
+    if (!isContextMenuOpen()) return;
+    if (ctxMenuEl?.contains(e.target) || ctxSubmenuEl?.contains(e.target)) return;
+    closeContextMenu();
+  });
+
+  window.addEventListener("blur", closeContextMenu);
+  window.addEventListener("resize", closeContextMenu);
+  trackListEl?.addEventListener("scroll", closeContextMenu, { passive: true });
+  frame.addEventListener("load", attachImmersiveFrameHooks);
+
+  document.addEventListener("keydown", (e) => {
+    if (!isContextMenuOpen()) return;
+    const subOpen = Boolean(ctxSubmenuEl && !ctxSubmenuEl.hidden);
+    const activeMenu = subOpen ? ctxSubmenuEl : ctxMenuEl;
+    const items = Array.from(activeMenu.querySelectorAll(".ctx-item:not(:disabled)"));
+    if (!items.length) return;
+    const idx = items.indexOf(document.activeElement);
+
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      items[(idx + 1 + items.length) % items.length]?.focus();
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      items[(idx - 1 + items.length) % items.length]?.focus();
+    } else if (e.key === "ArrowRight" && !subOpen && document.activeElement?._openSubmenu) {
+      e.preventDefault();
+      document.activeElement._openSubmenu();
+      ctxSubmenuEl.querySelector(".ctx-item:not(:disabled)")?.focus();
+    } else if (e.key === "ArrowLeft" && subOpen) {
+      e.preventDefault();
+      const parentBtn = ctxActiveSubBtn;
+      closeContextSubmenu();
+      parentBtn?.focus();
+    }
+  });
+}
+
 async function init() {
   if (window.location.protocol !== "http:" && window.location.protocol !== "https:") {
     return;
@@ -2221,6 +2948,7 @@ async function init() {
   bindUI();
   bindAudioTools();
   bindWindowControls();
+  bindContextMenu();
   frame.src = "/immersive/index.html";
 
   try {
