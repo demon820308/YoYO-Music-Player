@@ -16,6 +16,8 @@
     "allow-pick-folder",
     "allow-pick-audio-files",
     "allow-pick-lx-script",
+    "allow-reveal-in-explorer",
+    "allow-open-external-url",
     "allow-is-island-supported",
     "allow-open-island",
     "allow-close-island",
