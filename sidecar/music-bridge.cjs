@@ -76,6 +76,36 @@ function fixKuwoCover(url) {
   return String(url || '').replace(/^http:\/\/(?=[\w-]+\.kuwo\.cn\/)/, 'https://');
 }
 
+const STATUS_CACHE_TTL_MS = 45_000;
+const providerStatusCache = new Map();
+
+function clearProviderStatusCache(provider) {
+  providerStatusCache.delete(provider);
+}
+
+async function resolveProviderStatusWithCache(provider, { hasCredential, fetchStatus, ttlMs = STATUS_CACHE_TTL_MS }) {
+  if (!hasCredential) {
+    providerStatusCache.delete(provider);
+    return { loggedIn: false, user: null };
+  }
+  const cached = providerStatusCache.get(provider);
+  if (cached?.value?.loggedIn && Date.now() - cached.at < ttlMs) {
+    return cached.value;
+  }
+  try {
+    const fresh = await fetchStatus();
+    if (fresh?.loggedIn) {
+      providerStatusCache.set(provider, { value: fresh, at: Date.now() });
+    } else {
+      providerStatusCache.delete(provider);
+    }
+    return fresh;
+  } catch (err) {
+    if (hasCredential && cached?.value?.loggedIn) return cached.value;
+    throw err;
+  }
+}
+
 function httpRequestJson(targetUrl, { method = 'GET', headers = {}, body = null, timeoutMs = 10000 } = {}) {
   return new Promise((resolve, reject) => {
     const u = new URL(targetUrl);
@@ -224,22 +254,37 @@ function formatBodianLyrics(payload) {
 async function handleBodian(subpath, method, query, body) {
   const api = getBodianApi();
   if (subpath === '/status' && method === 'GET') {
-    const res = await api.request('login_status');
-    if (!res.ok) return { loggedIn: false, user: null, error: res.error?.message };
-    const u = res.data?.userInfo || res.data?.user || res.data;
-    const loggedIn = Boolean(res.data?.loggedIn ?? res.data?.isLoggedIn ?? (u && (u.uid || u.id)));
-    return {
-      loggedIn,
-      user: loggedIn
-        ? {
-            id: String(u.uid ?? u.id ?? ''),
-            nickname: String(u.nickname || u.name || '波点用户'),
-            avatarUrl: fixKuwoCover(u.avatarUrl || u.headImg || ''),
-            isVip: null,
-            vipLabel: '',
+    try {
+      return await resolveProviderStatusWithCache('bodian', {
+        hasCredential: true,
+        fetchStatus: async () => {
+          const res = await api.request('login_status');
+          if (!res.ok) {
+            const msg = String(res.error?.message || '');
+            if (/timeout|timed out|network|econn|enotfound|fetch/i.test(msg)) {
+              throw new Error(msg || '波点登录态检查超时');
+            }
+            return { loggedIn: false, user: null, error: msg || undefined };
           }
-        : null,
-    };
+          const u = res.data?.userInfo || res.data?.user || res.data;
+          const loggedIn = Boolean(res.data?.loggedIn ?? res.data?.isLoggedIn ?? (u && (u.uid || u.id)));
+          return {
+            loggedIn,
+            user: loggedIn
+              ? {
+                  id: String(u.uid ?? u.id ?? ''),
+                  nickname: String(u.nickname || u.name || '波点用户'),
+                  avatarUrl: fixKuwoCover(u.avatarUrl || u.headImg || ''),
+                  isVip: null,
+                  vipLabel: '',
+                }
+              : null,
+          };
+        },
+      });
+    } catch (err) {
+      return { loggedIn: false, user: null, error: err?.message };
+    }
   }
   if (subpath === '/qr/start' && method === 'POST') {
     if (bodianPendingQrKey) {
@@ -268,10 +313,12 @@ async function handleBodian(subpath, method, query, body) {
     if ((normalized.status === 'confirmed' || normalized.status === 'expired') && bodianPendingQrKey === key) {
       bodianPendingQrKey = '';
     }
+    if (normalized.status === 'confirmed') clearProviderStatusCache('bodian');
     return normalized;
   }
   if (subpath === '/logout' && method === 'POST') {
     bodianPendingQrKey = '';
+    clearProviderStatusCache('bodian');
     await api.request('logout');
     return { ok: true };
   }
@@ -377,11 +424,13 @@ function getKugouApi() {
   return kugouApi;
 }
 
-function cookieString() {
-  return Object.entries(kugouCookies)
-    .filter(([, v]) => v !== undefined && v !== null && String(v) !== '')
-    .map(([k, v]) => `${k}=${v}`)
-    .join('; ');
+// Pass an object instead of "; "-joined string: kugoumusicapi's cookieToJson does not trim keys after ';'.
+function kugouCookieObject(source = kugouCookies) {
+  const out = {};
+  for (const [k, v] of Object.entries(source || {})) {
+    if (v !== undefined && v !== null && String(v) !== '') out[k] = String(v);
+  }
+  return out;
 }
 
 function mergeKugouCookies(res) {
@@ -415,7 +464,7 @@ function mergeKugouCookies(res) {
 async function callKugou(fnName, params = {}) {
   const api = getKugouApi();
   if (typeof api[fnName] !== 'function') throw new Error(`KuGou API 缺少方法: ${fnName}`);
-  const res = await api[fnName]({ ...params, cookie: cookieString() });
+  const res = await api[fnName]({ ...params, cookie: kugouCookieObject() });
   mergeKugouCookies(res);
   return res?.body ?? res;
 }
@@ -515,39 +564,43 @@ async function kugouAnonymousSearch(q, limit, page = 1) {
 async function handleKugou(subpath, method, query, body) {
   await ensureKugouDfid();
   if (subpath === '/status' && method === 'GET') {
-    if (!kugouCookies.token || !kugouCookies.userid) return { loggedIn: false, user: null };
-    try {
-      const res = await callKugou('user_detail', {});
-      const d = res?.data || res;
-      const vipType = Number(d?.vip_type ?? d?.vipType ?? kugouCookies.vip_type ?? 0);
-      const isVip = Boolean(d?.is_vip === 1 || d?.is_vip === true || vipType > 0);
-      return {
-        loggedIn: true,
-        user: {
-          id: String(d?.userid || kugouCookies.userid),
-          nickname: String(d?.nickname || d?.username || '酷狗用户'),
-          avatarUrl: fixKugouCover(d?.pic || ''),
-          isVip,
-          vipLabel: isVip ? 'VIP' : '',
-        },
-      };
-    } catch (err) {
-      // Upstream explicit error_code means rejected/expired credentials, not a transient network glitch.
-      if (err?.body && typeof err.body.error_code === 'number' && err.body.error_code !== 0) {
-        return { loggedIn: false, user: null, error: String(err.body.error_msg || err.body.msg || '酷狗登录态已失效') };
-      }
-      const fallbackVip = Number(kugouCookies.vip_type || 0) > 0;
-      return {
-        loggedIn: Boolean(kugouCookies.token),
-        user: {
-          id: String(kugouCookies.userid),
-          nickname: '酷狗用户',
-          avatarUrl: '',
-          isVip: kugouCookies.vip_type !== undefined ? fallbackVip : null,
-          vipLabel: fallbackVip ? 'VIP' : '',
-        },
-      };
-    }
+    return resolveProviderStatusWithCache('kugou', {
+      hasCredential: Boolean(kugouCookies.token && kugouCookies.userid),
+      fetchStatus: async () => {
+        try {
+          const res = await callKugou('user_detail', {});
+          const d = res?.data || res;
+          const vipType = Number(d?.vip_type ?? d?.vipType ?? kugouCookies.vip_type ?? 0);
+          const isVip = Boolean(d?.is_vip === 1 || d?.is_vip === true || vipType > 0);
+          return {
+            loggedIn: true,
+            user: {
+              id: String(d?.userid || kugouCookies.userid),
+              nickname: String(d?.nickname || d?.username || '酷狗用户'),
+              avatarUrl: fixKugouCover(d?.pic || ''),
+              isVip,
+              vipLabel: isVip ? 'VIP' : '',
+            },
+          };
+        } catch (err) {
+          // Upstream explicit error_code means rejected/expired credentials, not a transient network glitch.
+          if (err?.body && typeof err.body.error_code === 'number' && err.body.error_code !== 0) {
+            return { loggedIn: false, user: null, error: String(err.body.error_msg || err.body.msg || '酷狗登录态已失效') };
+          }
+          const fallbackVip = Number(kugouCookies.vip_type || 0) > 0;
+          return {
+            loggedIn: Boolean(kugouCookies.token),
+            user: {
+              id: String(kugouCookies.userid),
+              nickname: '酷狗用户',
+              avatarUrl: '',
+              isVip: kugouCookies.vip_type !== undefined ? fallbackVip : null,
+              vipLabel: fallbackVip ? 'VIP' : '',
+            },
+          };
+        }
+      },
+    });
   }
   if (subpath === '/qr/start' && method === 'POST') {
     const kRes = await callKugou('login_qr_key', {});
@@ -568,6 +621,7 @@ async function handleKugou(subpath, method, query, body) {
       if (d?.token) kugouCookies.token = String(d.token);
       if (d?.userid) kugouCookies.userid = String(d.userid);
       writeJsonFile(KUGOU_SESSION_FILE, kugouCookies);
+      clearProviderStatusCache('kugou');
       return { status: 'confirmed', message: '登录成功' };
     }
     if (status === 0) return { status: 'expired', message: '二维码已过期，请刷新' };
@@ -581,6 +635,7 @@ async function handleKugou(subpath, method, query, body) {
     }
     kugouCookies = next;
     writeJsonFile(KUGOU_SESSION_FILE, kugouCookies);
+    clearProviderStatusCache('kugou');
     return { ok: true };
   }
   if (subpath === '/search' && method === 'GET') {
@@ -934,6 +989,7 @@ function verifyQqSessionOn401() {
         if (resp.status === 200 && !parseQqLoginStatus(resp.json).loggedIn && qqSessionState.token === sent) {
           saveQqSessionToken('');
           stopQqSessionRefresh();
+          clearProviderStatusCache('qq');
         }
       } catch {
         // Ignore transient status failures; keep session until confirmed invalid.
@@ -1019,26 +1075,32 @@ function buildQqQualityChain(requested) {
 
 async function handleQq(subpath, method, query, body) {
   if (subpath === '/status' && method === 'GET') {
-    if (!qqSessionState.token) return { loggedIn: false, user: null };
     try {
-      const resp = await qqFetch('/login/status');
-      const parsed = parseQqLoginStatus(resp.json);
-      if (!parsed.loggedIn && resp.status === 200) {
-        saveQqSessionToken('');
-        stopQqSessionRefresh();
-      } else if (parsed.loggedIn && parsed.user) {
-        scheduleQqSessionRefresh();
-        try {
-          const vipResp = await qqFetch('/user/vip');
-          const vipInfo = parseQqVipStatus(vipResp.json);
-          parsed.user.isVip = vipInfo.isVip;
-          parsed.user.vipLabel = vipInfo.vipLabel;
-        } catch {
-          parsed.user.isVip = null;
-          parsed.user.vipLabel = '';
-        }
-      }
-      return parsed;
+      return await resolveProviderStatusWithCache('qq', {
+        hasCredential: Boolean(qqSessionState.token),
+        fetchStatus: async () => {
+          const resp = await qqFetch('/login/status');
+          const parsed = parseQqLoginStatus(resp.json);
+          if (!parsed.loggedIn && resp.status === 200) {
+            saveQqSessionToken('');
+            stopQqSessionRefresh();
+            return parsed;
+          }
+          if (parsed.loggedIn && parsed.user) {
+            scheduleQqSessionRefresh();
+            try {
+              const vipResp = await qqFetch('/user/vip');
+              const vipInfo = parseQqVipStatus(vipResp.json);
+              parsed.user.isVip = vipInfo.isVip;
+              parsed.user.vipLabel = vipInfo.vipLabel;
+            } catch {
+              parsed.user.isVip = null;
+              parsed.user.vipLabel = '';
+            }
+          }
+          return parsed;
+        },
+      });
     } catch {
       return { loggedIn: false, user: null };
     }
@@ -1069,6 +1131,7 @@ async function handleQq(subpath, method, query, body) {
       const token = extractQqSessionToken(resp);
       if (token) saveQqSessionToken(token);
       if (qqPendingQrKey === key) qqPendingQrKey = '';
+      clearProviderStatusCache('qq');
       scheduleQqSessionRefresh();
     } else if (parsed.status === 'expired' || parsed.status === 'failed') {
       if (qqPendingQrKey === key) qqPendingQrKey = '';
@@ -1078,6 +1141,7 @@ async function handleQq(subpath, method, query, body) {
   if (subpath === '/logout' && method === 'POST') {
     qqPendingQrKey = '';
     stopQqSessionRefresh();
+    clearProviderStatusCache('qq');
     if (qqSessionState.token) {
       await qqFetch('/logout').catch(() => {});
       saveQqSessionToken('');
@@ -1271,24 +1335,32 @@ function normalizeNeteaseTrack(s) {
 
 async function handleNetease(subpath, method, query, body) {
   if (subpath === '/status' && method === 'GET') {
-    if (!neteaseSession.cookie) return { loggedIn: false, user: null };
-    const res = await callNetease('login_status', { timestamp: Date.now() });
-    const profile = res?.body?.data?.profile;
-    const account = res?.body?.data?.account;
-    const uid = profile?.userId || (!account?.anonimousUser ? account?.id : '') || '';
-    if (!uid || !profile) return { loggedIn: false, user: null };
-    if (String(uid) !== neteaseSession.uid) saveNeteaseCookie('', uid);
-    const isVip = Number(profile?.vipType || 0) > 0 || Number(account?.vipType || 0) > 0;
-    return {
-      loggedIn: true,
-      user: {
-        id: String(uid),
-        nickname: String(profile?.nickname || '网易云用户'),
-        avatarUrl: String(profile?.avatarUrl || '').replace(/^http:\/\//, 'https://'),
-        isVip,
-        vipLabel: isVip ? 'VIP' : '',
-      },
-    };
+    try {
+      return await resolveProviderStatusWithCache('netease', {
+        hasCredential: Boolean(neteaseSession.cookie),
+        fetchStatus: async () => {
+          const res = await callNetease('login_status', { timestamp: Date.now() });
+          const profile = res?.body?.data?.profile;
+          const account = res?.body?.data?.account;
+          const uid = profile?.userId || (!account?.anonimousUser ? account?.id : '') || '';
+          if (!uid || !profile) return { loggedIn: false, user: null };
+          if (String(uid) !== neteaseSession.uid) saveNeteaseCookie('', uid);
+          const isVip = Number(profile?.vipType || 0) > 0 || Number(account?.vipType || 0) > 0;
+          return {
+            loggedIn: true,
+            user: {
+              id: String(uid),
+              nickname: String(profile?.nickname || '网易云用户'),
+              avatarUrl: String(profile?.avatarUrl || '').replace(/^http:\/\//, 'https://'),
+              isVip,
+              vipLabel: isVip ? 'VIP' : '',
+            },
+          };
+        },
+      });
+    } catch {
+      return { loggedIn: false, user: null };
+    }
   }
   if (subpath === '/qr/start' && method === 'POST') {
     const keyRes = await callNetease('login_qr_key', { timestamp: Date.now() });
@@ -1308,6 +1380,7 @@ async function handleNetease(subpath, method, query, body) {
     if (code === 803) {
       const ck = (Array.isArray(res?.cookie) && res.cookie.length) ? res.cookie : (res?.body?.cookie || '');
       if (ck) saveNeteaseCookie(ck, '');
+      clearProviderStatusCache('netease');
       return { status: 'confirmed', message: '登录成功' };
     }
     return { status: 'waiting', message: res?.body?.message || '等待扫码…' };
@@ -1318,6 +1391,7 @@ async function handleNetease(subpath, method, query, body) {
     }
     neteaseSession = { cookie: '', uid: '' };
     writeJsonFile(NETEASE_SESSION_FILE, neteaseSession);
+    clearProviderStatusCache('netease');
     return { ok: true };
   }
   if (subpath === '/search' && method === 'GET') {
@@ -1393,6 +1467,22 @@ const lxManager = createLxManager({ sessionsDir: SESSIONS_DIR, readJsonFile, wri
 // ============================================================================
 // HTTP Server
 // ============================================================================
+function formatBridgeError(err) {
+  if (err instanceof Error) return err.message || String(err);
+  if (err && typeof err === 'object') {
+    const body = err.body && typeof err.body === 'object' ? err.body : null;
+    const msg = body?.error_msg || body?.msg || body?.message || err.message || err.msg;
+    const code = body?.error_code ?? body?.errcode ?? body?.code ?? err.code;
+    if (msg && code !== undefined && code !== null && code !== 0) return `${String(msg)} (code ${code})`;
+    if (msg) return String(msg);
+    if (code !== undefined && code !== null && code !== 0) return `上游接口返回错误 (code ${code})`;
+    try {
+      return JSON.stringify(err);
+    } catch {}
+  }
+  return String(err);
+}
+
 function sendJson(res, status, data) {
   const payload = JSON.stringify(data);
   res.writeHead(status, {
@@ -1473,7 +1563,7 @@ const server = http.createServer(async (req, res) => {
     else result = await handleQq(subpath, method, u.searchParams, body);
     return sendJson(res, 200, result);
   } catch (err) {
-    return sendJson(res, 502, { error: err instanceof Error ? err.message : String(err) });
+    return sendJson(res, 502, { error: formatBridgeError(err) });
   }
 });
 
@@ -1497,5 +1587,9 @@ module.exports = {
   cleanNeteaseCookie,
   formatBodianLyrics,
   ensureKugouDeviceCookies,
+  kugouCookieObject,
+  formatBridgeError,
   normalizeBodianQrStatus,
+  resolveProviderStatusWithCache,
+  clearProviderStatusCache,
 };

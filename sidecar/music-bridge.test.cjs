@@ -297,3 +297,132 @@ test('QQ: parseQqQrCheckResponse classifies hints, cooldowns, and channels accur
   assert.equal(retryLater.reason, 'retry-later');
   assert.equal(retryLater.retryAfterMs, 5000);
 });
+
+test('status cache: caches loggedIn within TTL, does not cache loggedOut, falls back on transient error, and clears cleanly', async () => {
+  const provider = 'test-cache-provider';
+  bridge.clearProviderStatusCache(provider);
+  let calls = 0;
+
+  const first = await bridge.resolveProviderStatusWithCache(provider, {
+    hasCredential: true,
+    ttlMs: 1000,
+    fetchStatus: async () => {
+      calls += 1;
+      return { loggedIn: true, user: { id: 'u1', nickname: 'Tester' } };
+    },
+  });
+  assert.equal(first.loggedIn, true);
+  assert.equal(calls, 1);
+
+  const cached = await bridge.resolveProviderStatusWithCache(provider, {
+    hasCredential: true,
+    ttlMs: 1000,
+    fetchStatus: async () => {
+      calls += 1;
+      return { loggedIn: true, user: { id: 'u2', nickname: 'ShouldNotRun' } };
+    },
+  });
+  assert.equal(cached.user.id, 'u1');
+  assert.equal(calls, 1);
+
+  const staleFallback = await bridge.resolveProviderStatusWithCache(provider, {
+    hasCredential: true,
+    ttlMs: 0,
+    fetchStatus: async () => {
+      calls += 1;
+      throw new Error('upstream timeout');
+    },
+  });
+  assert.equal(staleFallback.loggedIn, true);
+  assert.equal(staleFallback.user.id, 'u1');
+  assert.equal(calls, 2);
+
+  const loggedOut = await bridge.resolveProviderStatusWithCache(provider, {
+    hasCredential: true,
+    ttlMs: 0,
+    fetchStatus: async () => {
+      calls += 1;
+      return { loggedIn: false, user: null };
+    },
+  });
+  assert.equal(loggedOut.loggedIn, false);
+  assert.equal(calls, 3);
+
+  await assert.rejects(
+    () =>
+      bridge.resolveProviderStatusWithCache(provider, {
+        hasCredential: true,
+        ttlMs: 0,
+        fetchStatus: async () => {
+          throw new Error('still down');
+        },
+      }),
+    /still down/
+  );
+
+  await bridge.resolveProviderStatusWithCache(provider, {
+    hasCredential: true,
+    ttlMs: 60_000,
+    fetchStatus: async () => {
+      calls += 1;
+      return { loggedIn: true, user: { id: 'u3', nickname: 'Fresh' } };
+    },
+  });
+  assert.equal(calls, 4);
+
+  bridge.clearProviderStatusCache(provider);
+  const afterClear = await bridge.resolveProviderStatusWithCache(provider, {
+    hasCredential: true,
+    ttlMs: 60_000,
+    fetchStatus: async () => {
+      calls += 1;
+      return { loggedIn: true, user: { id: 'u4', nickname: 'AfterClear' } };
+    },
+  });
+  assert.equal(afterClear.user.id, 'u4');
+  assert.equal(calls, 5);
+
+  const noCred = await bridge.resolveProviderStatusWithCache(provider, {
+    hasCredential: false,
+    ttlMs: 60_000,
+    fetchStatus: async () => {
+      calls += 1;
+      return { loggedIn: true, user: { id: 'u5' } };
+    },
+  });
+  assert.deepEqual(noCred, { loggedIn: false, user: null });
+  assert.equal(calls, 5);
+});
+
+test('Kugou: kugouCookieObject returns clean key/value object without empty entries', () => {
+  assert.deepEqual(
+    bridge.kugouCookieObject({
+      KUGOU_API_GUID: 'abc',
+      token: 'tok123',
+      userid: 42,
+      empty: '',
+      nil: null,
+      undef: undefined,
+    }),
+    {
+      KUGOU_API_GUID: 'abc',
+      token: 'tok123',
+      userid: '42',
+    }
+  );
+  assert.deepEqual(bridge.kugouCookieObject(null), {});
+});
+
+test('bridge: formatBridgeError formats Error and non-Error upstream rejections cleanly', () => {
+  assert.equal(bridge.formatBridgeError(new Error('boom')), 'boom');
+  assert.equal(
+    bridge.formatBridgeError({ status: 502, body: { status: 0, error_code: 20010 } }),
+    '上游接口返回错误 (code 20010)'
+  );
+  assert.equal(
+    bridge.formatBridgeError({ status: 502, body: { error_code: 20018, error_msg: 'token expired' } }),
+    'token expired (code 20018)'
+  );
+  assert.equal(bridge.formatBridgeError({ status: 502, reason: 'bad' }), '{"status":502,"reason":"bad"}');
+  assert.notEqual(bridge.formatBridgeError({}), '[object Object]');
+});

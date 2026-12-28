@@ -91,6 +91,9 @@ const state = {
   onlineSearchHasMore: false,
   onlineLoadingText: "",
   onlineStatus: {},
+  onlineCache: {},
+  onlineStatusCheckedAt: {},
+  onlineStatusPending: {},
   qrChannel: "qq",
   lxStatus: { activeId: "", activeScript: null, scripts: [] },
   lxPlatform: "wy",
@@ -1866,9 +1869,11 @@ function renderTracks() {
     empty.className = "empty-state";
     if (state.activeTab === "online") {
       const provSt = state.onlineStatus[state.onlineProvider];
-      empty.textContent = provSt?.loggedIn
-        ? `在上方搜索「${PROVIDER_LABELS[state.onlineProvider]}」歌曲，或点击上方歌单收听`
-        : `在上方搜索「${PROVIDER_LABELS[state.onlineProvider]}」歌曲，或扫码登录后打开「我的歌单」`;
+      empty.textContent = !provSt && state.onlineStatusPending[state.onlineProvider]
+        ? `正在检查「${PROVIDER_LABELS[state.onlineProvider]}」登录状态…`
+        : provSt?.loggedIn
+          ? `在上方搜索「${PROVIDER_LABELS[state.onlineProvider]}」歌曲，或点击上方歌单收听`
+          : `在上方搜索「${PROVIDER_LABELS[state.onlineProvider]}」歌曲，或扫码登录后打开「我的歌单」`;
     } else {
       empty.textContent = state.tracks.length
         ? "没有匹配的歌曲"
@@ -2410,6 +2415,82 @@ function updateLxSummary() {
   el.textContent = `${LX_PLAT_LABELS[state.lxPlatform] || "网易云"} · ${scriptText} · ${dirText}`;
 }
 
+const ONLINE_STATUS_TTL_MS = 90_000;
+const ONLINE_PLAYLIST_REFRESH_COOLDOWN_MS = 5_000;
+const onlineStatusInFlight = {};
+const onlinePlaylistRefreshedAt = {};
+
+function getOnlineCache(provider) {
+  if (!state.onlineCache[provider]) {
+    state.onlineCache[provider] = {
+      tracks: [],
+      playlists: [],
+      activePlaylistId: "",
+      tracksByPlaylistId: {},
+      searchQuery: "",
+      searchPage: 1,
+      searchHasMore: false,
+    };
+  }
+  return state.onlineCache[provider];
+}
+
+function saveOnlineProviderCache(provider) {
+  const c = getOnlineCache(provider);
+  c.tracks = state.onlineTracks;
+  c.playlists = state.onlinePlaylists;
+  c.activePlaylistId = state.activePlaylistId;
+  c.searchQuery = state.onlineSearchQuery;
+  c.searchPage = state.onlineSearchPage;
+  c.searchHasMore = state.onlineSearchHasMore;
+}
+
+function clearOnlineProviderCache(provider) {
+  delete state.onlineCache[provider];
+  delete state.onlineStatusCheckedAt[provider];
+  delete onlinePlaylistRefreshedAt[provider];
+}
+
+function renderOnlinePlaylistChips(provider = state.onlineProvider) {
+  const wrap = $("online-playlists");
+  if (!wrap) return;
+  wrap.innerHTML = "";
+  for (const pl of state.onlinePlaylists) {
+    const chip = document.createElement("div");
+    chip.className = "folder-chip clickable";
+    chip.dataset.playlistId = String(pl.id);
+    if (String(pl.id) === state.activePlaylistId) chip.classList.add("active");
+    const label = document.createElement("span");
+    label.textContent = pl.trackCount ? `${pl.name} (${pl.trackCount})` : pl.name;
+    chip.appendChild(label);
+    chip.addEventListener("click", () => void selectOnlinePlaylist(pl, provider));
+    wrap.appendChild(chip);
+  }
+}
+
+function syncOnlinePlaylistButton(loading = false) {
+  const btn = $("btn-online-playlists");
+  if (!btn) return;
+  const provider = state.onlineProvider;
+  const isRefresh = Boolean(state.onlineStatus[provider]?.loggedIn && state.onlinePlaylists.length);
+  btn.classList.toggle("is-loading", loading);
+  btn.disabled = loading;
+  btn.textContent = loading ? (isRefresh ? "刷新中…" : "加载中…") : (isRefresh ? "刷新歌单" : "我的歌单");
+}
+
+function restoreOnlineProviderCache(provider) {
+  const c = state.onlineCache[provider];
+  state.onlineTracks = c ? c.tracks : [];
+  state.onlinePlaylists = c ? c.playlists : [];
+  state.activePlaylistId = c ? c.activePlaylistId : "";
+  state.onlineSearchQuery = c ? c.searchQuery : "";
+  state.onlineSearchPage = c ? c.searchPage : 1;
+  state.onlineSearchHasMore = c ? c.searchHasMore : false;
+  state.onlineLoadingText = "";
+  syncOnlinePlaylistButton(false);
+  renderOnlinePlaylistChips(provider);
+}
+
 function updateOnlineAccountUI() {
   const isLx = state.onlineProvider === "lxmusic";
   $("online-account-row").hidden = isLx;
@@ -2441,6 +2522,13 @@ function updateOnlineAccountUI() {
     loginBtn.classList.remove("primary");
     plBtn.classList.add("primary");
     logoutBtn.hidden = false;
+  } else if (!st && state.onlineStatusPending[state.onlineProvider]) {
+    label.textContent = `${PROVIDER_LABELS[state.onlineProvider]}：检查中…`;
+    if (vipBadge) vipBadge.hidden = true;
+    loginBtn.textContent = "扫码登录";
+    loginBtn.classList.remove("primary");
+    plBtn.classList.remove("primary");
+    logoutBtn.hidden = true;
   } else {
     label.textContent = `${PROVIDER_LABELS[state.onlineProvider]}：未登录`;
     if (vipBadge) vipBadge.hidden = true;
@@ -2449,27 +2537,76 @@ function updateOnlineAccountUI() {
     plBtn.classList.remove("primary");
     logoutBtn.hidden = true;
   }
+  syncOnlinePlaylistButton(Boolean(plBtn?.classList.contains("is-loading")));
 }
 
-async function refreshOnlineStatus(provider = state.onlineProvider, { autoLoadPlaylists = true } = {}) {
+async function refreshOnlineStatus(provider = state.onlineProvider, { autoLoadPlaylists = true, force = false } = {}) {
   if (provider === "lxmusic") {
+    if (
+      !force &&
+      state.lxStatus?.scripts?.length &&
+      Date.now() - (state.onlineStatusCheckedAt.lxmusic || 0) < ONLINE_STATUS_TTL_MS
+    ) {
+      if (provider === state.onlineProvider) updateOnlineAccountUI();
+      return;
+    }
     try {
       const res = await apiJson("/api/online/lxmusic/status");
       state.lxStatus = res;
+      state.onlineStatusCheckedAt.lxmusic = Date.now();
     } catch (err) {
       showToast(`读取洛雪状态失败：${err.message}`);
     }
-    updateOnlineAccountUI();
+    if (provider === state.onlineProvider) updateOnlineAccountUI();
     return;
   }
-  try {
-    const res = await apiJson(`/api/online/${provider}/status`);
-    state.onlineStatus[provider] = res;
-  } catch (err) {
-    state.onlineStatus[provider] = { loggedIn: false, error: err.message };
+
+  if (
+    !force &&
+    state.onlineStatus[provider]?.loggedIn &&
+    Date.now() - (state.onlineStatusCheckedAt[provider] || 0) < ONLINE_STATUS_TTL_MS
+  ) {
+    if (state.activeTab === "online" && provider === state.onlineProvider) {
+      updateOnlineAccountUI();
+      if (autoLoadPlaylists && !state.onlinePlaylists.length && !state.onlineTracks.length) {
+        void loadOnlinePlaylists({ autoSelectFirst: true, silentEmpty: true });
+      }
+    }
+    return;
   }
+
+  if (onlineStatusInFlight[provider]) {
+    await onlineStatusInFlight[provider];
+    return;
+  }
+
+  state.onlineStatusPending[provider] = true;
+  if (!state.onlineStatus[provider] && provider === state.onlineProvider) {
+    updateOnlineAccountUI();
+    renderTracks();
+  }
+
+  const req = (async () => {
+    try {
+      const res = await apiJson(`/api/online/${provider}/status`);
+      state.onlineStatus[provider] = res;
+      state.onlineStatusCheckedAt[provider] = Date.now();
+    } catch (err) {
+      if (!state.onlineStatus[provider]?.loggedIn) {
+        state.onlineStatus[provider] = { loggedIn: false, error: err.message };
+      }
+    } finally {
+      delete state.onlineStatusPending[provider];
+      delete onlineStatusInFlight[provider];
+    }
+  })();
+
+  onlineStatusInFlight[provider] = req;
+  await req;
+
+  if (provider !== state.onlineProvider) return;
   updateOnlineAccountUI();
-  if (state.activeTab === "online" && provider === state.onlineProvider) {
+  if (state.activeTab === "online") {
     if (
       autoLoadPlaylists &&
       state.onlineStatus[provider]?.loggedIn &&
@@ -2545,16 +2682,30 @@ async function runOnlineSearch(targetPage = 1) {
   });
 }
 
-async function selectOnlinePlaylist(pl, provider = state.onlineProvider) {
+async function selectOnlinePlaylist(pl, provider = state.onlineProvider, { force = false } = {}) {
   const seq = ++onlineTrackLoadSeq;
-  state.activePlaylistId = String(pl.id);
+  const pid = String(pl.id);
+  state.activePlaylistId = pid;
   resetOnlineSearchPaging();
   try {
-    localStorage.setItem(`yoyo_last_playlist_${provider}`, String(pl.id));
+    localStorage.setItem(`yoyo_last_playlist_${provider}`, pid);
   } catch {}
   const wrap = $("online-playlists");
+  const cachedTracks = !force ? state.onlineCache[provider]?.tracksByPlaylistId?.[pid] : null;
+  if (Array.isArray(cachedTracks)) {
+    wrap.querySelectorAll(".folder-chip").forEach((c) => {
+      c.classList.toggle("active", c.dataset.playlistId === pid);
+      c.classList.remove("is-loading");
+    });
+    const likedIds = new Set(state.tracks.filter((t) => t.liked).map((t) => t.id));
+    state.onlineTracks = cachedTracks.map((t) => ({ ...t, liked: likedIds.has(t.id) }));
+    state.onlineLoadingText = "";
+    saveOnlineProviderCache(provider);
+    renderTracks();
+    return;
+  }
   wrap.querySelectorAll(".folder-chip").forEach((c) => {
-    const isThis = c.dataset.playlistId === String(pl.id);
+    const isThis = c.dataset.playlistId === pid;
     c.classList.toggle("active", isThis);
     c.classList.toggle("is-loading", isThis);
   });
@@ -2568,10 +2719,13 @@ async function selectOnlinePlaylist(pl, provider = state.onlineProvider) {
     if (seq !== onlineTrackLoadSeq || provider !== state.onlineProvider) return;
     state.onlineLoadingText = "";
     const likedIds = new Set(state.tracks.filter((t) => t.liked).map((t) => t.id));
-    state.onlineTracks = (Array.isArray(tr.tracks) ? tr.tracks : []).map((t) => ({
+    const tracks = (Array.isArray(tr.tracks) ? tr.tracks : []).map((t) => ({
       ...t,
       liked: likedIds.has(t.id),
     }));
+    state.onlineTracks = tracks;
+    getOnlineCache(provider).tracksByPlaylistId[pid] = tracks;
+    saveOnlineProviderCache(provider);
     renderTracks();
   } catch (err) {
     if (seq !== onlineTrackLoadSeq || provider !== state.onlineProvider) return;
@@ -2585,71 +2739,65 @@ async function selectOnlinePlaylist(pl, provider = state.onlineProvider) {
   }
 }
 
-async function loadOnlinePlaylists({ autoSelectFirst = false, silentEmpty = false } = {}) {
+async function loadOnlinePlaylists({ autoSelectFirst = false, silentEmpty = false, force = false, manual = false } = {}) {
   const provider = state.onlineProvider;
   if (provider === "lxmusic") return;
-  const btn = $("btn-online-playlists");
+  if (manual && state.onlinePlaylists.length) {
+    const last = onlinePlaylistRefreshedAt[provider] || 0;
+    if (Date.now() - last < ONLINE_PLAYLIST_REFRESH_COOLDOWN_MS) {
+      showToast("刚刚已刷新，请稍后再试");
+      return;
+    }
+  }
   const wrap = $("online-playlists");
-  if (btn && btn.disabled) return;
   const seq = ++onlinePlaylistSeq;
-  await withBusy(btn, async () => {
-    const origText = btn ? btn.textContent : "我的歌单";
-    if (btn) {
-      btn.classList.add("is-loading");
-      btn.textContent = "加载中…";
-    }
-    if (!state.onlineTracks.length) {
-      state.onlineLoadingText = `正在加载「${PROVIDER_LABELS[provider]}」歌单…`;
-      renderTracks();
-    }
-    try {
-      const res = await apiJson(`/api/online/${provider}/playlists`);
-      if (seq !== onlinePlaylistSeq || provider !== state.onlineProvider) return;
-      const list = Array.isArray(res.playlists) ? res.playlists : [];
-      state.onlinePlaylists = list;
+  syncOnlinePlaylistButton(true);
+  if (!state.onlineTracks.length) {
+    state.onlineLoadingText = `正在加载「${PROVIDER_LABELS[provider]}」歌单…`;
+    renderTracks();
+  }
+  try {
+    const res = await apiJson(`/api/online/${provider}/playlists`);
+    if (seq !== onlinePlaylistSeq || provider !== state.onlineProvider) return;
+    const list = Array.isArray(res.playlists) ? res.playlists : [];
+    if (force) getOnlineCache(provider).tracksByPlaylistId = {};
+    if (manual) onlinePlaylistRefreshedAt[provider] = Date.now();
+    state.onlinePlaylists = list;
+    saveOnlineProviderCache(provider);
+    renderOnlinePlaylistChips(provider);
+    syncOnlinePlaylistButton(true);
+    if (!list.length) {
       wrap.innerHTML = "";
-      if (!list.length) {
-        state.onlineLoadingText = "";
-        renderTracks();
-        if (!silentEmpty) showToast("暂无歌单（请先扫码登录）");
-        return;
-      }
-      for (const pl of list) {
-        const chip = document.createElement("div");
-        chip.className = "folder-chip clickable";
-        chip.dataset.playlistId = String(pl.id);
-        if (String(pl.id) === state.activePlaylistId) chip.classList.add("active");
-        const label = document.createElement("span");
-        label.textContent = pl.trackCount ? `${pl.name} (${pl.trackCount})` : pl.name;
-        chip.appendChild(label);
-        chip.addEventListener("click", () => void selectOnlinePlaylist(pl, provider));
-        wrap.appendChild(chip);
-      }
-      if (autoSelectFirst) {
-        let savedId = "";
+      state.onlineLoadingText = "";
+      renderTracks();
+      if (!silentEmpty) showToast("暂无歌单（请先扫码登录）");
+      return;
+    }
+    if (autoSelectFirst) {
+      let savedId = state.activePlaylistId || "";
+      if (!savedId) {
         try {
           savedId = localStorage.getItem(`yoyo_last_playlist_${provider}`) || "";
         } catch {}
-        const target = list.find((p) => String(p.id) === savedId) || list[0];
-        if (target) {
-          void selectOnlinePlaylist(target, provider);
-          return;
-        }
       }
-      state.onlineLoadingText = "";
-      renderTracks();
-    } catch (err) {
-      if (seq !== onlinePlaylistSeq || provider !== state.onlineProvider) return;
-      state.onlineLoadingText = "";
-      renderTracks();
-      if (!silentEmpty) showToast(`获取歌单失败：${err.message}`, true);
-    } finally {
-      if (btn) {
-        btn.classList.remove("is-loading");
-        btn.textContent = origText;
+      const target = list.find((p) => String(p.id) === savedId) || list[0];
+      if (target) {
+        void selectOnlinePlaylist(target, provider, { force });
+        return;
       }
     }
-  });
+    state.onlineLoadingText = "";
+    renderTracks();
+  } catch (err) {
+    if (seq !== onlinePlaylistSeq || provider !== state.onlineProvider) return;
+    state.onlineLoadingText = "";
+    renderTracks();
+    if (!silentEmpty) showToast(`获取歌单失败：${err.message}`, true);
+  } finally {
+    if (seq === onlinePlaylistSeq && provider === state.onlineProvider) {
+      syncOnlinePlaylistButton(false);
+    }
+  }
 }
 
 function stopQrLogin() {
@@ -2738,10 +2886,16 @@ async function startQrLogin() {
         if (chk.status === "confirmed") {
           stopQrLogin();
           showToast(`${PROVIDER_LABELS[provider]} 登录成功`);
-          state.onlinePlaylists = [];
-          state.onlineTracks = [];
-          await refreshOnlineStatus(provider, { autoLoadPlaylists: false });
-          void loadOnlinePlaylists({ autoSelectFirst: true });
+          clearOnlineProviderCache(provider);
+          if (provider === state.onlineProvider) {
+            state.onlinePlaylists = [];
+            state.onlineTracks = [];
+            state.activePlaylistId = "";
+          }
+          await refreshOnlineStatus(provider, { autoLoadPlaylists: false, force: true });
+          if (state.onlineStatus[provider]?.loggedIn) {
+            void loadOnlinePlaylists({ autoSelectFirst: true, force: true });
+          }
           return;
         }
         if (chk.status === "failed") {
@@ -2814,6 +2968,7 @@ function bindUI() {
       state.activeTab = btn.dataset.tab || "all";
       syncTabPanels();
       if (state.activeTab === "online") {
+        updateOnlineAccountUI();
         void refreshOnlineStatus();
       }
       renderTracks();
@@ -2822,20 +2977,19 @@ function bindUI() {
 
   document.querySelectorAll(".provider-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
+      const nextProvider = btn.dataset.provider || "kugou";
+      if (nextProvider === state.onlineProvider) return;
       document.querySelectorAll(".provider-btn").forEach((b) => b.classList.remove("active"));
       btn.classList.add("active");
+      saveOnlineProviderCache(state.onlineProvider);
       onlineSearchSeq++;
       onlinePlaylistSeq++;
       onlineTrackLoadSeq++;
-      state.onlineProvider = btn.dataset.provider || "kugou";
-      state.onlineTracks = [];
-      state.onlinePlaylists = [];
-      state.activePlaylistId = "";
-      resetOnlineSearchPaging();
-      state.onlineLoadingText = "";
-      $("online-playlists").innerHTML = "";
-      void refreshOnlineStatus();
+      state.onlineProvider = nextProvider;
+      restoreOnlineProviderCache(nextProvider);
+      updateOnlineAccountUI();
       renderTracks();
+      void refreshOnlineStatus(nextProvider);
     });
   });
 
@@ -3227,20 +3381,23 @@ function bindUI() {
   });
   bindUpdateModalEvents();
   $("btn-online-login").addEventListener("click", () => void startQrLogin());
-  $("btn-online-playlists").addEventListener("click", () =>
-    void loadOnlinePlaylists({ autoSelectFirst: !state.onlineTracks.length })
-  );
+  $("btn-online-playlists").addEventListener("click", () => {
+    if ($("btn-online-playlists")?.disabled) return;
+    void loadOnlinePlaylists({ autoSelectFirst: true, force: true, manual: true });
+  });
   $("btn-online-logout").addEventListener("click", async () => {
     try {
-      await apiJson(`/api/online/${state.onlineProvider}/logout`, { method: "POST" });
+      const provider = state.onlineProvider;
+      await apiJson(`/api/online/${provider}/logout`, { method: "POST" });
       onlinePlaylistSeq++;
       onlineTrackLoadSeq++;
+      clearOnlineProviderCache(provider);
       state.onlinePlaylists = [];
       state.onlineTracks = [];
       state.activePlaylistId = "";
       state.onlineLoadingText = "";
       $("online-playlists").innerHTML = "";
-      await refreshOnlineStatus(state.onlineProvider, { autoLoadPlaylists: false });
+      await refreshOnlineStatus(provider, { autoLoadPlaylists: false, force: true });
       renderTracks();
       showToast("已退出登录");
     } catch (err) {
