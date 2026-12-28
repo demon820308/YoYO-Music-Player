@@ -70,6 +70,7 @@ pub struct ServerState {
     pub store: Arc<Mutex<LibraryStore>>,
     pub online_tracks: Arc<Mutex<HashMap<String, TrackRecord>>>,
     pub online_audio_cache: Arc<Mutex<HashMap<String, CachedAudioInfo>>>,
+    pub resolving_status: Arc<Mutex<HashMap<String, (String, Instant)>>>,
     pub last_audio_error: Arc<Mutex<HashMap<String, (String, Instant)>>>,
     pub cover_miss_cache: Arc<Mutex<HashMap<String, Instant>>>,
     pub cover_search_sem: Arc<Semaphore>,
@@ -99,6 +100,7 @@ pub async fn start_server(
         store,
         online_tracks: Arc::new(Mutex::new(HashMap::new())),
         online_audio_cache: Arc::new(Mutex::new(HashMap::new())),
+        resolving_status: Arc::new(Mutex::new(HashMap::new())),
         last_audio_error: Arc::new(Mutex::new(HashMap::new())),
         cover_miss_cache: Arc::new(Mutex::new(HashMap::new())),
         cover_search_sem: Arc::new(Semaphore::new(3)),
@@ -1281,6 +1283,52 @@ fn extract_lx_direct_target(track: &TrackRecord) -> Option<(&'static str, String
     }
 }
 
+fn online_source_label(source: &str) -> &'static str {
+    match source {
+        "qq" => "QQ",
+        "netease" => "网易云",
+        "kugou" => "酷狗",
+        "bodian" => "波点",
+        "lxmusic" => "洛雪音源",
+        _ => "在线音源",
+    }
+}
+
+fn set_resolving_status(state: &ServerState, track_id: &str, msg: impl Into<String>) {
+    state
+        .resolving_status
+        .lock()
+        .unwrap()
+        .insert(track_id.to_string(), (msg.into(), Instant::now()));
+}
+
+struct ResolvingGuard {
+    map: Arc<Mutex<HashMap<String, (String, Instant)>>>,
+    track_id: String,
+}
+
+impl ResolvingGuard {
+    fn new(
+        map: &Arc<Mutex<HashMap<String, (String, Instant)>>>,
+        track_id: &str,
+        initial: String,
+    ) -> Self {
+        map.lock()
+            .unwrap()
+            .insert(track_id.to_string(), (initial, Instant::now()));
+        Self {
+            map: map.clone(),
+            track_id: track_id.to_string(),
+        }
+    }
+}
+
+impl Drop for ResolvingGuard {
+    fn drop(&mut self) {
+        self.map.lock().unwrap().remove(&self.track_id);
+    }
+}
+
 async fn try_lx_fallback_audio(
     state: &ServerState,
     track: &TrackRecord,
@@ -1288,6 +1336,7 @@ async fn try_lx_fallback_audio(
 ) -> Option<CachedAudioInfo> {
     if let Some((plat, native_id, song_id)) = extract_lx_direct_target(track) {
         let payload = json!({
+            "trackId": track.id,
             "platform": plat,
             "nativeId": native_id,
             "songmid": native_id,
@@ -1324,6 +1373,7 @@ async fn try_lx_fallback_audio(
         return None;
     }
     let payload = json!({
+        "trackId": track.id,
         "title": track.title,
         "artist": track.artist,
         "album": track.album,
@@ -1379,8 +1429,14 @@ async fn resolve_online_audio_url(
     if let Some((u, is_preview)) = cached {
         return Ok((u, true, is_preview));
     }
+    let _guard = ResolvingGuard::new(
+        &state.resolving_status,
+        &track.id,
+        format!("正在解析 {}…", online_source_label(&track.source)),
+    );
     let mut meta = track.meta.clone().unwrap_or_else(|| json!({}));
     if let Some(obj) = meta.as_object_mut() {
+        obj.insert("trackId".to_string(), json!(track.id));
         if let Some(q) = quality {
             if !q.is_empty() {
                 obj.insert("quality".to_string(), json!(q));
@@ -1450,6 +1506,7 @@ async fn resolve_online_audio_url(
     };
 
     if track.source != "lxmusic" {
+        set_resolving_status(state, &track.id, "主源不可用，正在尝试洛雪换源…");
         if let Some(fb_info) = try_lx_fallback_audio(state, track, quality).await {
             let fb_url = fb_info.url.clone();
             state
@@ -2004,20 +2061,54 @@ async fn get_track_audio_info(
     let payload = match info {
         Some(item) => json!({
             "cached": true,
+            "resolving": false,
+            "status": "",
             "quality": item.quality,
             "platform": item.platform,
             "fallback": item.fallback,
             "backupScript": item.backup_script,
             "isPreview": item.is_preview,
         }),
-        None => json!({
-            "cached": false,
-            "quality": "",
-            "platform": "",
-            "fallback": false,
-            "backupScript": "",
-            "isPreview": false,
-        }),
+        None => {
+            let rust_status = state
+                .resolving_status
+                .lock()
+                .unwrap()
+                .get(&id)
+                .and_then(|(msg, ts)| {
+                    if ts.elapsed() < Duration::from_secs(30) {
+                        Some(msg.clone())
+                    } else {
+                        None
+                    }
+                });
+            let status = if let Some(base_msg) = rust_status {
+                let encoded: String = url::form_urlencoded::byte_serialize(id.as_bytes()).collect();
+                let path = format!("/online/lxmusic/audio-status?trackId={encoded}");
+                match sidecar_request(&state, Method::GET, &path, None).await {
+                    Ok((st, val)) if st.is_success() => val
+                        .get("status")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.to_string())
+                        .unwrap_or(base_msg),
+                    _ => base_msg,
+                }
+            } else {
+                String::new()
+            };
+            json!({
+                "cached": false,
+                "resolving": !status.is_empty(),
+                "status": status,
+                "quality": "",
+                "platform": "",
+                "fallback": false,
+                "backupScript": "",
+                "isPreview": false,
+            })
+        }
     };
     (
         StatusCode::OK,

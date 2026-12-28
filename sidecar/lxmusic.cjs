@@ -1356,8 +1356,29 @@ function createLxManager({ sessionsDir, readJsonFile, writeJsonFile, makeTrackId
   let runtimeScriptId = '';
   const backupRuntimes = new Map();
   const inFlightAudio = new Map();
+  const resolvingStatus = new Map();
   const probeTrackCache = new Map();
   const platformHealth = new Map();
+  const LX_PLATFORM_LABELS = { wy: '网易云', tx: 'QQ', kg: '酷狗', kw: '酷我', mg: '咪咕' };
+
+  function formatQualityLabel(q) {
+    const val = String(q || '').toLowerCase();
+    if (val === 'flac') return 'FLAC';
+    if (val === 'flac24bit') return 'FLAC 24bit';
+    return val || '';
+  }
+
+  function setResolveStatus(trackId, text) {
+    const id = String(trackId || '').trim();
+    const msg = String(text || '').trim();
+    if (!id || !msg) return;
+    resolvingStatus.set(id, { text: msg, updatedAt: Date.now() });
+  }
+
+  function clearResolveStatus(trackId) {
+    const id = String(trackId || '').trim();
+    if (id) resolvingStatus.delete(id);
+  }
 
   function persistOtherSourceCache() {
     const entries = Object.entries(otherSourceCache);
@@ -1744,11 +1765,21 @@ function createLxManager({ sessionsDir, readJsonFile, writeJsonFile, makeTrackId
         hasMore: tracks.length > 0 && (platform === 'all' || tracks.length >= Math.min(limit, 10)),
       };
     }
-    async function resolveOnPlatform(rt, sourceDecl, platform, meta, preferred, callTimeoutMs = 10000, maxQualities = 0) {
+    if (subpath === '/audio-status' && method === 'GET') {
+      const trackId = String(query.get('trackId') || '').trim();
+      const entry = trackId ? resolvingStatus.get(trackId) : null;
+      if (entry && Date.now() - entry.updatedAt > 30000) {
+        resolvingStatus.delete(trackId);
+        return { resolving: false, status: '' };
+      }
+      return { resolving: Boolean(entry), status: entry ? entry.text : '' };
+    }
+    async function resolveOnPlatform(rt, sourceDecl, platform, meta, preferred, callTimeoutMs = 10000, maxQualities = 0, onQuality = null) {
       const fullChain = buildQualityChain(sourceDecl.qualitys, meta?.qualities, preferred);
       const chain = maxQualities > 0 ? fullChain.slice(0, maxQualities) : fullChain;
       let lastErr = new Error('未获取到可播放链接');
       for (const quality of chain) {
+        if (onQuality) onQuality(quality);
         const reqType = sourceDecl.rawQualityMap?.[quality] || quality;
         const musicInfo = buildMusicInfo({ ...meta, platform }, quality);
         try {
@@ -1766,7 +1797,7 @@ function createLxManager({ sessionsDir, readJsonFile, writeJsonFile, makeTrackId
       throw lastErr;
     }
 
-    async function resolveFallbackAudio(rt, script, params) {
+    async function resolveFallbackAudio(rt, script, params, onStatus = null) {
       const title = String(params?.title || params?.name || '').trim();
       const artist = String(params?.artist || params?.singer || '').trim();
       const album = String(params?.album || params?.albumName || '').trim();
@@ -1779,6 +1810,7 @@ function createLxManager({ sessionsDir, readJsonFile, writeJsonFile, makeTrackId
       const cached = getCachedOtherSource(excludePlatform, nativeId);
       if (cached && script.sources?.[cached.platform]) {
         try {
+          const platLabel = LX_PLATFORM_LABELS[cached.platform] || cached.platform;
           const resolved = await resolveOnPlatform(
             rt,
             script.sources[cached.platform],
@@ -1787,6 +1819,7 @@ function createLxManager({ sessionsDir, readJsonFile, writeJsonFile, makeTrackId
             preferred,
             8000,
             2,
+            (q) => onStatus?.(`正在跨源切换至 ${platLabel}（${formatQualityLabel(q)}）…`),
           );
           recordPlatformSuccess(script.id, cached.platform);
           return { ...resolved, platform: cached.platform, fallback: true, otherSourceCached: true };
@@ -1800,6 +1833,7 @@ function createLxManager({ sessionsDir, readJsonFile, writeJsonFile, makeTrackId
       );
       if (!platforms.length) throw new Error('当前脚本没有可用于换源的其他平台');
 
+      onStatus?.('主源不可用，正在搜索其他平台换源…');
       const searchQuery = artist ? `${title} ${artist}` : title;
       const searchResults = await Promise.all(
         platforms.map(async (plat) => {
@@ -1828,6 +1862,7 @@ function createLxManager({ sessionsDir, readJsonFile, writeJsonFile, makeTrackId
         if (!sourceDecl) continue;
         try {
           const meta = matched.meta || matched;
+          const platLabel = LX_PLATFORM_LABELS[plat] || plat;
           const resolved = await resolveOnPlatform(
             rt,
             sourceDecl,
@@ -1836,6 +1871,7 @@ function createLxManager({ sessionsDir, readJsonFile, writeJsonFile, makeTrackId
             preferred,
             8000,
             2,
+            (q) => onStatus?.(`正在跨源切换至 ${platLabel}（${formatQualityLabel(q)}）…`),
           );
           recordPlatformSuccess(script.id, plat);
           setCachedOtherSource(excludePlatform, nativeId, { platform: plat, meta, score });
@@ -1852,6 +1888,8 @@ function createLxManager({ sessionsDir, readJsonFile, writeJsonFile, makeTrackId
       const { runtime: rt, script } = await ensureRuntime();
       const platform = String(body.platform || '').toLowerCase();
       const preferred = normalizeQuality(body.quality) || '320k';
+      const trackId = String(body.trackId || '').trim();
+      const report = (msg) => setResolveStatus(trackId, msg);
       const dedupKey = `${script.id}|${platform}|${String(body.nativeId || body.songmid || body.title || '')}|${preferred}`;
       if (inFlightAudio.has(dedupKey)) return inFlightAudio.get(dedupKey);
 
@@ -1861,7 +1899,17 @@ function createLxManager({ sessionsDir, readJsonFile, writeJsonFile, makeTrackId
           throw new Error(`当前脚本「${script.name}」不支持平台: ${platform}`);
         }
         try {
-          const res = await resolveOnPlatform(rt, sourceDecl, platform, body, preferred, 10000);
+          const platLabel = LX_PLATFORM_LABELS[platform] || platform;
+          const res = await resolveOnPlatform(
+            rt,
+            sourceDecl,
+            platform,
+            body,
+            preferred,
+            10000,
+            0,
+            (q) => report(`正在解析 ${platLabel}（${formatQualityLabel(q)}）…`),
+          );
           recordPlatformSuccess(script.id, platform);
           return { ...res, platform };
         } catch (err) {
@@ -1873,15 +1921,20 @@ function createLxManager({ sessionsDir, readJsonFile, writeJsonFile, makeTrackId
       const tryFallback = async () => {
         if (!body.title && !body.name) return null;
         try {
-          return await resolveFallbackAudio(rt, script, {
-            title: body.title || body.name,
-            artist: body.artist || body.singer || '',
-            album: body.album || body.albumName || '',
-            duration: body.duration || 0,
-            excludePlatform: platform,
-            nativeId: body.nativeId || body.songmid || '',
-            quality: preferred,
-          });
+          return await resolveFallbackAudio(
+            rt,
+            script,
+            {
+              title: body.title || body.name,
+              artist: body.artist || body.singer || '',
+              album: body.album || body.albumName || '',
+              duration: body.duration || 0,
+              excludePlatform: platform,
+              nativeId: body.nativeId || body.songmid || '',
+              quality: preferred,
+            },
+            report,
+          );
         } catch {
           return null;
         }
@@ -1893,8 +1946,18 @@ function createLxManager({ sessionsDir, readJsonFile, writeJsonFile, makeTrackId
           const backupDecl = backup.sources?.[platform];
           if (!backupDecl) continue;
           try {
+            report(`正在尝试备用脚本「${backup.name}」…`);
             const backupRt = await ensureBackupRuntime(backup);
-            const res = await resolveOnPlatform(backupRt, backupDecl, platform, body, preferred, 8000, 2);
+            const res = await resolveOnPlatform(
+              backupRt,
+              backupDecl,
+              platform,
+              body,
+              preferred,
+              8000,
+              2,
+              (q) => report(`正在尝试备用脚本「${backup.name}」（${formatQualityLabel(q)}）…`),
+            );
             return { ...res, platform, backupScript: backup.name };
           } catch {}
         }
@@ -1934,12 +1997,18 @@ function createLxManager({ sessionsDir, readJsonFile, writeJsonFile, makeTrackId
       try {
         return await task;
       } finally {
+        clearResolveStatus(trackId);
         if (inFlightAudio.get(dedupKey) === task) inFlightAudio.delete(dedupKey);
       }
     }
     if (subpath === '/fallback-audio' && method === 'POST') {
       const { runtime: rt, script } = await ensureRuntime();
-      return resolveFallbackAudio(rt, script, body);
+      const trackId = String(body.trackId || '').trim();
+      try {
+        return await resolveFallbackAudio(rt, script, body, (msg) => setResolveStatus(trackId, msg));
+      } finally {
+        clearResolveStatus(trackId);
+      }
     }
     if (subpath === '/lyric' && method === 'POST') {
       const { runtime: rt, script } = await ensureRuntime();

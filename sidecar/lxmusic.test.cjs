@@ -298,3 +298,45 @@ test('buildLxSearchUrl computes platform pagination parameters', () => {
   assert.match(buildLxSearchUrl('mg', '晴天', 30, 4), /pageNo=4&pageSize=30/);
   assert.match(buildLxSearchUrl('wy', '晴天', 30, 0), /offset=0/);
 });
+
+test('handleLx /audio-status reports live resolving progress and clears when finished', async () => {
+  const { mgr, dir } = makeManager(async () => true);
+  try {
+    const slowScript = `
+      /*!
+       * @name SlowSource
+       * @version 1.0.0
+       */
+      lx.on(lx.EVENT_NAMES.request, async () => {
+        await new Promise((r) => setTimeout(r, 120));
+        return 'https://93.184.216.34/slow-ok.mp3';
+      });
+      lx.send(lx.EVENT_NAMES.inited, {
+        sources: { tx: { name: 'QQ', type: 'music', actions: ['musicUrl'], qualitys: ['320k'] } }
+      });
+    `;
+    await mgr.handleLx('/scripts/import', 'POST', new URLSearchParams(), { code: slowScript, fileName: 'slow.js' });
+
+    const req = mgr.handleLx('/audio', 'POST', new URLSearchParams(), {
+      trackId: 'test_1',
+      platform: 'tx',
+      nativeId: '009',
+      quality: '320k',
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    const mid = await mgr.handleLx('/audio-status', 'GET', new URLSearchParams('trackId=test_1'), {});
+    assert.equal(mid.resolving, true);
+    assert.match(mid.status, /QQ/);
+    assert.match(mid.status, /320k/);
+
+    const res = await req;
+    assert.equal(res.url, 'https://93.184.216.34/slow-ok.mp3');
+
+    const after = await mgr.handleLx('/audio-status', 'GET', new URLSearchParams('trackId=test_1'), {});
+    assert.equal(after.resolving, false);
+    assert.equal(after.status, '');
+  } finally {
+    mgr.dispose();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -329,6 +329,9 @@ function applyAudioEffects(immediate = false) {
 
 loadAudioFx();
 let toastTimer = 0;
+let resolveHintTimer = 0;
+let resolvePollTimer = 0;
+let resolveHintShown = false;
 let lastMediaMetaKey = "";
 let skipTimer = 0;
 let consecutivePlayErrors = 0;
@@ -342,6 +345,7 @@ const LX_PLAT_LABELS = { all: "聚合", wy: "网易云", tx: "QQ", kg: "酷狗",
 
 function showToast(msg, isError = false) {
   if (!toastEl) return;
+  resolveHintShown = false;
   toastEl.textContent = msg;
   toastEl.classList.toggle("error", Boolean(isError));
   toastEl.hidden = false;
@@ -349,6 +353,76 @@ function showToast(msg, isError = false) {
   toastTimer = setTimeout(() => {
     toastEl.hidden = true;
   }, isError ? 4500 : 2400);
+}
+
+function showResolveStatusToast(msg) {
+  if (!toastEl || !msg) return;
+  toastEl.textContent = msg;
+  toastEl.classList.remove("error");
+  toastEl.hidden = false;
+  resolveHintShown = true;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => {
+    toastEl.hidden = true;
+    resolveHintShown = false;
+  }, 15000);
+}
+
+function stopResolveStatusWatch({ hideToast = false } = {}) {
+  clearTimeout(resolveHintTimer);
+  clearInterval(resolvePollTimer);
+  resolveHintTimer = 0;
+  resolvePollTimer = 0;
+  if (hideToast && resolveHintShown) {
+    clearTimeout(toastTimer);
+    toastTimer = 0;
+    if (toastEl) toastEl.hidden = true;
+  }
+  resolveHintShown = false;
+}
+
+function startResolveStatusWatch(track) {
+  stopResolveStatusWatch({ hideToast: true });
+  if (!track || !isOnlineSource(track.source)) return;
+  const watchId = track.id;
+  const qParam = track.source === "lxmusic" && state.lxQuality
+    ? `?quality=${encodeURIComponent(state.lxQuality)}`
+    : "";
+  const fallbackLabel = PROVIDER_LABELS[track.source] || "在线音源";
+  resolveHintTimer = setTimeout(() => {
+    resolveHintTimer = 0;
+    if (state.selectedTrackId !== watchId || audio.paused || audio.readyState >= 3) return;
+    const poll = async () => {
+      if (state.selectedTrackId !== watchId || audio.paused) {
+        stopResolveStatusWatch();
+        return;
+      }
+      try {
+        const info = await apiJson(`/api/library/tracks/${encodeURIComponent(watchId)}/audio-info${qParam}`);
+        if (state.selectedTrackId !== watchId || audio.paused) {
+          stopResolveStatusWatch();
+          return;
+        }
+        if (info?.resolving && info.status) {
+          showResolveStatusToast(info.status);
+        } else if (info?.cached) {
+          if (resolveHintShown) {
+            showResolveStatusToast(`正在缓冲「${track.title || ""}」…`);
+          }
+          clearInterval(resolvePollTimer);
+          resolvePollTimer = 0;
+        } else if (!resolveHintShown) {
+          showResolveStatusToast(`正在解析 ${fallbackLabel}…`);
+        }
+      } catch {
+        if (!resolveHintShown && state.selectedTrackId === watchId && !audio.paused) {
+          showResolveStatusToast(`正在解析 ${fallbackLabel}…`);
+        }
+      }
+    };
+    void poll();
+    resolvePollTimer = setInterval(() => void poll(), 500);
+  }, 600);
 }
 
 async function withBusy(btn, fn) {
@@ -1113,6 +1187,10 @@ async function selectTrack(trackId, autoPlay = true, nextQueue = null, nextSourc
   void loadLyricsFor(track.id);
   if (autoPlay) {
     playAudioWithFeedback();
+    if (isOnlineSource(track.source)) startResolveStatusWatch(track);
+    else stopResolveStatusWatch({ hideToast: true });
+  } else {
+    stopResolveStatusWatch({ hideToast: true });
   }
 }
 
@@ -3357,6 +3435,7 @@ function bindUI() {
   ["play", "playing", "pause", "volumechange", "durationchange", "seeked"].forEach((ev) => {
     audio.addEventListener(ev, () => {
       if (ev === "playing") {
+        stopResolveStatusWatch({ hideToast: true });
         consecutivePlayErrors = 0;
         lastFailedTrackId = "";
         retriedTrackId = "";
@@ -3404,6 +3483,7 @@ function bindUI() {
         }
       }
       if (ev === "pause") {
+        stopResolveStatusWatch({ hideToast: true });
         clearTimeout(prefetchTimer);
         prefetchTimer = 0;
       }
@@ -3443,8 +3523,10 @@ function bindUI() {
       audio.src = audioUrlFor(tr, true);
       audio.load();
       audio.play().catch(() => {});
+      startResolveStatusWatch(tr);
       return;
     }
+    stopResolveStatusWatch({ hideToast: false });
     let detail = "";
     if (tr && isOnlineSource(tr.source)) {
       try {
