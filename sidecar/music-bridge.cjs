@@ -277,12 +277,14 @@ async function handleBodian(subpath, method, query, body) {
   }
   if (subpath === '/search' && method === 'GET') {
     const q = (query.get('q') || '').trim();
-    if (!q) return { tracks: [] };
+    if (!q) return { tracks: [], page: 1, limit: 30, hasMore: false };
     const limit = Math.min(50, Math.max(1, Number(query.get('limit')) || 30));
-    const res = await api.request('search', { query: q, limit, offset: 0 });
+    const page = Math.max(1, Math.floor(Number(query.get('page')) || 1));
+    const res = await api.request('search', { query: q, limit, offset: (page - 1) * limit });
     if (!res.ok) throw new Error(res.error?.message || '波点搜索失败');
     const list = Array.isArray(res.data?.resultList) ? res.data.resultList : [];
-    return { tracks: list.map(normalizeBodianTrack).filter(Boolean) };
+    const tracks = list.map(normalizeBodianTrack).filter(Boolean);
+    return { tracks, page, limit, hasMore: tracks.length >= Math.min(limit, 10) };
   }
   if (subpath === '/playlists' && method === 'GET') {
     const playlists = [];
@@ -501,8 +503,8 @@ function normalizeKugouTrack(raw) {
   };
 }
 
-async function kugouAnonymousSearch(q, limit) {
-  const url = `http://mobilecdn.kugou.com/api/v3/search/song?format=json&keyword=${encodeURIComponent(q)}&page=1&pagesize=${limit}&showtype=1`;
+async function kugouAnonymousSearch(q, limit, page = 1) {
+  const url = `http://mobilecdn.kugou.com/api/v3/search/song?format=json&keyword=${encodeURIComponent(q)}&page=${page}&pagesize=${limit}&showtype=1`;
   const resp = await httpRequestJson(url, {
     headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36' },
   });
@@ -583,16 +585,19 @@ async function handleKugou(subpath, method, query, body) {
   }
   if (subpath === '/search' && method === 'GET') {
     const q = (query.get('q') || '').trim();
-    if (!q) return { tracks: [] };
+    if (!q) return { tracks: [], page: 1, limit: 30, hasMore: false };
     const limit = Math.min(50, Math.max(1, Number(query.get('limit')) || 30));
+    const page = Math.max(1, Math.floor(Number(query.get('page')) || 1));
     try {
-      const res = await callKugou('search', { keywords: q, pagesize: limit, page: 1 });
+      const res = await callKugou('search', { keywords: q, pagesize: limit, page });
       const lists = res?.data?.lists || res?.data?.info;
       if (Array.isArray(lists) && lists.length) {
-        return { tracks: lists.map(normalizeKugouTrack).filter(Boolean) };
+        const tracks = lists.map(normalizeKugouTrack).filter(Boolean);
+        return { tracks, page, limit, hasMore: tracks.length >= Math.min(limit, 10) };
       }
     } catch {}
-    return { tracks: await kugouAnonymousSearch(q, limit) };
+    const tracks = await kugouAnonymousSearch(q, limit, page);
+    return { tracks, page, limit, hasMore: tracks.length >= Math.min(limit, 10) };
   }
   if (subpath === '/playlists' && method === 'GET') {
     const res = await callKugou('user_playlist', { pagesize: 100, page: 1 });
@@ -840,13 +845,13 @@ function parseQqVipStatus(json) {
   return { isVip: null, vipLabel: '' };
 }
 
-async function qqAnonymousSearch(q, limit) {
+async function qqAnonymousSearch(q, limit, page = 1) {
   const payload = {
     comm: { ct: 19, cv: 1859, uin: '0' },
     req: {
       method: 'DoSearchForQQMusicDesktop',
       module: 'music.search.SearchCgiService',
-      param: { grp: 1, num_per_page: limit, page_num: 1, query: q, search_type: 7 },
+      param: { grp: 1, num_per_page: limit, page_num: page, query: q, search_type: 7 },
     },
   };
   const resp = await fetch('https://u.y.qq.com/cgi-bin/musicu.fcg', {
@@ -1081,18 +1086,21 @@ async function handleQq(subpath, method, query, body) {
   }
   if (subpath === '/search' && method === 'GET') {
     const q = (query.get('q') || '').trim();
-    if (!q) return { tracks: [] };
+    if (!q) return { tracks: [], page: 1, limit: 20, hasMore: false };
     const limit = Math.min(20, Math.max(1, Number(query.get('limit')) || 20));
+    const page = Math.max(1, Math.floor(Number(query.get('page')) || 1));
     if (qqPort) {
       try {
-        const resp = await qqFetch('/search', { query: { keyword: q, type: 'song', page: 1, limit } });
+        const resp = await qqFetch('/search', { query: { keyword: q, type: 'song', page, limit } });
         const items = resp.json?.items || resp.json?.data?.items;
         if (resp.status >= 200 && resp.status < 300 && Array.isArray(items) && items.length) {
-          return { tracks: items.map(normalizeQqTrack).filter(Boolean) };
+          const tracks = items.map(normalizeQqTrack).filter(Boolean);
+          return { tracks, page, limit, hasMore: tracks.length >= Math.min(limit, 10) };
         }
       } catch {}
     }
-    return { tracks: await qqAnonymousSearch(q, limit) };
+    const tracks = await qqAnonymousSearch(q, limit, page);
+    return { tracks, page, limit, hasMore: tracks.length >= Math.min(limit, 10) };
   }
   if (subpath === '/playlists' && method === 'GET') {
     if (!qqSessionState.token) return { playlists: [] };
@@ -1314,11 +1322,13 @@ async function handleNetease(subpath, method, query, body) {
   }
   if (subpath === '/search' && method === 'GET') {
     const q = (query.get('q') || '').trim();
-    if (!q) return { tracks: [] };
+    if (!q) return { tracks: [], page: 1, limit: 30, hasMore: false };
     const limit = Math.min(50, Math.max(1, Number(query.get('limit')) || 30));
-    const res = await callNetease('cloudsearch', { keywords: q, type: 1, limit, offset: 0 });
+    const page = Math.max(1, Math.floor(Number(query.get('page')) || 1));
+    const res = await callNetease('cloudsearch', { keywords: q, type: 1, limit, offset: (page - 1) * limit });
     const list = res?.body?.result?.songs;
-    return { tracks: Array.isArray(list) ? list.map(normalizeNeteaseTrack).filter(Boolean) : [] };
+    const tracks = Array.isArray(list) ? list.map(normalizeNeteaseTrack).filter(Boolean) : [];
+    return { tracks, page, limit, hasMore: tracks.length >= Math.min(limit, 10) };
   }
   if (subpath === '/playlists' && method === 'GET') {
     let uid = neteaseSession.uid;

@@ -840,6 +840,30 @@ body {
   padding: 4px 10px 12px;
 }
 
+.search-pagination {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 12px 4px 6px;
+}
+
+.search-page-btn {
+  min-width: 72px;
+}
+
+.search-page-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.search-page-info {
+  font-size: 12px;
+  color: var(--text-muted);
+  min-width: 56px;
+  text-align: center;
+}
+
 .track-row {
   display: flex;
   align-items: center;
@@ -1132,7 +1156,7 @@ body {
 
 .toast {
   position: fixed;
-  bottom: 24px;
+  top: 12px;
   left: 50%;
   transform: translateX(-50%);
   padding: 9px 18px;
@@ -1142,7 +1166,8 @@ body {
   color: var(--text);
   font-size: 13px;
   z-index: 100;
-  max-width: min(480px, 90vw);
+  pointer-events: none;
+  max-width: min(480px, calc(100vw - 360px));
   text-align: center;
   box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
 }

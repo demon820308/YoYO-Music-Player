@@ -722,16 +722,29 @@ function makeLxTrack(
   };
 }
 
-async function searchLxSongs(platform, query, limit, makeTrackId) {
+function buildLxSearchUrl(platform, query, limit, page = 1) {
+  const enc = encodeURIComponent(String(query || '').trim());
+  const lim = Math.min(50, Math.max(1, Number(limit) || 30));
+  const p = Math.max(1, Math.floor(Number(page) || 1));
+  if (platform === 'wy') return `https://music.163.com/api/cloudsearch/pc?s=${enc}&type=1&limit=${lim}&offset=${(p - 1) * lim}`;
+  if (platform === 'kg') return `https://mobiles.kugou.com/api/v3/search/song?format=json&keyword=${enc}&page=${p}&pagesize=${lim}&showtype=1`;
+  if (platform === 'tx') return `https://c.y.qq.com/soso/fcgi-bin/client_search_cp?format=json&p=${p}&n=${lim}&w=${enc}`;
+  if (platform === 'kw') return `https://search.kuwo.cn/r.s?all=${enc}&ft=music&itemset=web_2013&client=kt&pn=${p - 1}&rn=${lim}&rformat=json&encoding=utf8`;
+  if (platform === 'mg') return `https://pd.musicapp.migu.cn/MIGUM3.0/v1.0/content/search_all.do?text=${enc}&pageNo=${p}&pageSize=${lim}&searchSwitch=%7B%22song%22%3A1%7D`;
+  return '';
+}
+
+async function searchLxSongs(platform, query, limit, makeTrackId, page = 1) {
   const q = String(query || '').trim();
   if (!q) return [];
   const lim = Math.min(50, Math.max(1, Number(limit) || 30));
+  const p = Math.max(1, Math.floor(Number(page) || 1));
   if (platform === 'all') {
     const perPlat = Math.max(4, Math.ceil(lim / 3));
     const lists = await Promise.all(
       SUPPORTED_PLATFORMS.map(async (plat) => {
         try {
-          return await withTimeout(searchLxSongs(plat, q, perPlat, makeTrackId), 6000, '搜索超时');
+          return await withTimeout(searchLxSongs(plat, q, perPlat, makeTrackId, p), 6000, '搜索超时');
         } catch {
           return [];
         }
@@ -757,7 +770,7 @@ async function searchLxSongs(platform, query, limit, makeTrackId) {
 
   if (platform === 'wy') {
     const json = await catalogFetchJson(
-      `https://music.163.com/api/cloudsearch/pc?s=${enc}&type=1&limit=${lim}&offset=0`,
+      buildLxSearchUrl('wy', q, lim, p),
       'https://music.163.com/',
     );
     const list = json?.result?.songs;
@@ -789,7 +802,7 @@ async function searchLxSongs(platform, query, limit, makeTrackId) {
 
   if (platform === 'kg') {
     const json = await catalogFetchJson(
-      `https://mobiles.kugou.com/api/v3/search/song?format=json&keyword=${enc}&page=1&pagesize=${lim}&showtype=1`,
+      buildLxSearchUrl('kg', q, lim, p),
     );
     const list = json?.data?.info;
     if (!Array.isArray(list)) return [];
@@ -832,7 +845,7 @@ async function searchLxSongs(platform, query, limit, makeTrackId) {
 
   if (platform === 'tx') {
     const json = await catalogFetchJson(
-      `https://c.y.qq.com/soso/fcgi-bin/client_search_cp?format=json&p=1&n=${lim}&w=${enc}`,
+      buildLxSearchUrl('tx', q, lim, p),
       'https://y.qq.com/',
     );
     const list = json?.data?.song?.list;
@@ -870,7 +883,7 @@ async function searchLxSongs(platform, query, limit, makeTrackId) {
 
   if (platform === 'kw') {
     const json = await catalogFetchJson(
-      `https://search.kuwo.cn/r.s?all=${enc}&ft=music&itemset=web_2013&client=kt&pn=0&rn=${lim}&rformat=json&encoding=utf8`,
+      buildLxSearchUrl('kw', q, lim, p),
     );
     const list = json?.abslist;
     if (!Array.isArray(list)) return [];
@@ -903,7 +916,7 @@ async function searchLxSongs(platform, query, limit, makeTrackId) {
 
   if (platform === 'mg') {
     const json = await catalogFetchJson(
-      `https://pd.musicapp.migu.cn/MIGUM3.0/v1.0/content/search_all.do?text=${enc}&pageNo=1&pageSize=${lim}&searchSwitch=%7B%22song%22%3A1%7D`,
+      buildLxSearchUrl('mg', q, lim, p),
       'https://music.migu.cn/',
     );
     const list = json?.songResultData?.result;
@@ -1306,7 +1319,7 @@ async function checkAudioReachable(audioUrl, timeoutMs = 6000) {
   return res.statusCode;
 }
 
-async function verifyAudioUrlPlayable(audioUrl, timeoutMs = 5000) {
+async function verifyAudioUrlPlayable(audioUrl, timeoutMs = 2500) {
   const headers = { 'User-Agent': BROWSER_UA, Range: 'bytes=0-15' };
   const ref = refererForUrl(audioUrl);
   if (ref) headers.Referer = ref;
@@ -1721,12 +1734,19 @@ function createLxManager({ sessionsDir, readJsonFile, writeJsonFile, makeTrackId
     if (subpath === '/search' && method === 'GET') {
       const platform = String(query.get('platform') || 'wy').toLowerCase();
       const q = String(query.get('q') || '').trim();
-      const limit = Number(query.get('limit')) || 30;
-      const tracks = await searchLxSongs(platform, q, limit, makeTrackId);
-      return { tracks };
+      const limit = Math.min(50, Math.max(1, Number(query.get('limit')) || 30));
+      const page = Math.max(1, Math.floor(Number(query.get('page')) || 1));
+      const tracks = await searchLxSongs(platform, q, limit, makeTrackId, page);
+      return {
+        tracks,
+        page,
+        limit,
+        hasMore: tracks.length > 0 && (platform === 'all' || tracks.length >= Math.min(limit, 10)),
+      };
     }
-    async function resolveOnPlatform(rt, sourceDecl, platform, meta, preferred, callTimeoutMs = 20000) {
-      const chain = buildQualityChain(sourceDecl.qualitys, meta?.qualities, preferred);
+    async function resolveOnPlatform(rt, sourceDecl, platform, meta, preferred, callTimeoutMs = 10000, maxQualities = 0) {
+      const fullChain = buildQualityChain(sourceDecl.qualitys, meta?.qualities, preferred);
+      const chain = maxQualities > 0 ? fullChain.slice(0, maxQualities) : fullChain;
       let lastErr = new Error('未获取到可播放链接');
       for (const quality of chain) {
         const reqType = sourceDecl.rawQualityMap?.[quality] || quality;
@@ -1765,7 +1785,8 @@ function createLxManager({ sessionsDir, readJsonFile, writeJsonFile, makeTrackId
             cached.platform,
             cached.meta,
             preferred,
-            15000,
+            8000,
+            2,
           );
           recordPlatformSuccess(script.id, cached.platform);
           return { ...resolved, platform: cached.platform, fallback: true, otherSourceCached: true };
@@ -1785,7 +1806,7 @@ function createLxManager({ sessionsDir, readJsonFile, writeJsonFile, makeTrackId
           try {
             const list = await withTimeout(
               searchLxSongs(plat, searchQuery, 15, makeTrackId),
-              6000,
+              4000,
               '搜索超时',
             );
             const matched = matchFallbackCandidate(list, { title, artist, album, duration });
@@ -1813,7 +1834,8 @@ function createLxManager({ sessionsDir, readJsonFile, writeJsonFile, makeTrackId
             plat,
             meta,
             preferred,
-            15000,
+            8000,
+            2,
           );
           recordPlatformSuccess(script.id, plat);
           setCachedOtherSource(excludePlatform, nativeId, { platform: plat, meta, score });
@@ -1839,7 +1861,7 @@ function createLxManager({ sessionsDir, readJsonFile, writeJsonFile, makeTrackId
           throw new Error(`当前脚本「${script.name}」不支持平台: ${platform}`);
         }
         try {
-          const res = await resolveOnPlatform(rt, sourceDecl, platform, body, preferred, 20000);
+          const res = await resolveOnPlatform(rt, sourceDecl, platform, body, preferred, 10000);
           recordPlatformSuccess(script.id, platform);
           return { ...res, platform };
         } catch (err) {
@@ -1872,7 +1894,7 @@ function createLxManager({ sessionsDir, readJsonFile, writeJsonFile, makeTrackId
           if (!backupDecl) continue;
           try {
             const backupRt = await ensureBackupRuntime(backup);
-            const res = await resolveOnPlatform(backupRt, backupDecl, platform, body, preferred, 15000);
+            const res = await resolveOnPlatform(backupRt, backupDecl, platform, body, preferred, 8000, 2);
             return { ...res, platform, backupScript: backup.name };
           } catch {}
         }
@@ -1981,6 +2003,7 @@ module.exports = {
   normalizeQuality,
   buildQualityChain,
   buildMusicInfo,
+  buildLxSearchUrl,
   loadScriptIntoSandbox,
   decompressBody,
   encodeFormData,

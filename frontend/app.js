@@ -86,12 +86,22 @@ const state = {
   onlineTracks: [],
   onlinePlaylists: [],
   activePlaylistId: "",
+  onlineSearchQuery: "",
+  onlineSearchPage: 1,
+  onlineSearchHasMore: false,
   onlineLoadingText: "",
   onlineStatus: {},
   qrChannel: "qq",
   lxStatus: { activeId: "", activeScript: null, scripts: [] },
   lxPlatform: "wy",
-  lxQuality: localStorage.getItem("yoyo_lx_quality") || "320k",
+  lxQuality: (() => {
+    const raw = localStorage.getItem("yoyo_lx_quality");
+    if (raw === "flac24bit") {
+      localStorage.setItem("yoyo_lx_quality", "flac");
+      return "flac";
+    }
+    return raw === "128k" || raw === "320k" || raw === "flac" ? raw : "320k";
+  })(),
   downloads: {},
   alignJob: { active: false, track_id: "", device_mode: "", stage: "", error: "" },
 };
@@ -1756,7 +1766,10 @@ function renderLikedFilters() {
 function renderTracks() {
   const list = getFilteredTracks();
   if (state.activeTab === "online") {
-    summaryEl.textContent = `${PROVIDER_LABELS[state.onlineProvider]} · ${list.length} 首歌曲`;
+    const isPagedSearch = !state.activePlaylistId && state.onlineSearchQuery && list.length > 0;
+    summaryEl.textContent = isPagedSearch
+      ? `${PROVIDER_LABELS[state.onlineProvider]} · 第 ${state.onlineSearchPage} 页 · ${list.length} 首歌曲`
+      : `${PROVIDER_LABELS[state.onlineProvider]} · ${list.length} 首歌曲`;
   } else {
     summaryEl.textContent = `${list.length} / ${state.tracks.length} 首歌曲`;
   }
@@ -1888,6 +1901,38 @@ function renderTracks() {
 
     row.appendChild(like);
     trackListEl.appendChild(row);
+  }
+
+  if (
+    state.activeTab === "online" &&
+    !state.activePlaylistId &&
+    state.onlineSearchQuery &&
+    list.length > 0 &&
+    (state.onlineSearchPage > 1 || state.onlineSearchHasMore)
+  ) {
+    const pager = document.createElement("div");
+    pager.className = "search-pagination";
+
+    const prevBtn = document.createElement("button");
+    prevBtn.type = "button";
+    prevBtn.className = "pill-btn search-page-btn";
+    prevBtn.textContent = "上一页";
+    prevBtn.disabled = state.onlineSearchPage <= 1;
+    prevBtn.addEventListener("click", () => void runOnlineSearch(state.onlineSearchPage - 1));
+
+    const info = document.createElement("span");
+    info.className = "search-page-info";
+    info.textContent = `第 ${state.onlineSearchPage} 页`;
+
+    const nextBtn = document.createElement("button");
+    nextBtn.type = "button";
+    nextBtn.className = "pill-btn search-page-btn";
+    nextBtn.textContent = "下一页";
+    nextBtn.disabled = !state.onlineSearchHasMore;
+    nextBtn.addEventListener("click", () => void runOnlineSearch(state.onlineSearchPage + 1));
+
+    pager.append(prevBtn, info, nextBtn);
+    trackListEl.appendChild(pager);
   }
 }
 
@@ -2362,36 +2407,59 @@ async function refreshOnlineStatus(provider = state.onlineProvider, { autoLoadPl
 
 let onlineSearchSeq = 0;
 
-async function runOnlineSearch() {
-  const q = $("online-search-input").value.trim();
+function resetOnlineSearchPaging() {
+  state.onlineSearchQuery = "";
+  state.onlineSearchPage = 1;
+  state.onlineSearchHasMore = false;
+}
+
+async function runOnlineSearch(targetPage = 1) {
+  const page = Math.max(1, Math.floor(Number(targetPage) || 1));
+  const q = page === 1
+    ? $("online-search-input").value.trim()
+    : (state.onlineSearchQuery || $("online-search-input").value.trim());
   if (!q) return;
   const seq = ++onlineSearchSeq;
   onlineTrackLoadSeq += 1;
   const provider = state.onlineProvider;
   const platform = state.lxPlatform;
   const btn = $("btn-online-search");
+  const prevTracks = state.onlineTracks;
   state.activePlaylistId = "";
   $("online-playlists").querySelectorAll(".folder-chip.active").forEach((c) => c.classList.remove("active"));
   await withBusy(btn, async () => {
     const label = provider === "lxmusic" ? (LX_PLAT_LABELS[platform] || PROVIDER_LABELS[provider]) : PROVIDER_LABELS[provider];
-    state.onlineLoadingText = `正在搜索 ${label}…`;
+    state.onlineLoadingText = page > 1 ? `正在加载 ${label} 第 ${page} 页…` : `正在搜索 ${label}…`;
     renderTracks();
     try {
       const platQs = provider === "lxmusic" ? `&platform=${encodeURIComponent(platform)}` : "";
       const res = await apiJson(
-        `/api/online/${provider}/search?q=${encodeURIComponent(q)}&limit=30${platQs}`
+        `/api/online/${provider}/search?q=${encodeURIComponent(q)}&limit=30&page=${page}${platQs}`
       );
       if (seq !== onlineSearchSeq) return;
       state.onlineLoadingText = "";
       const likedIds = new Set(state.tracks.filter((t) => t.liked).map((t) => t.id));
-      state.onlineTracks = (Array.isArray(res.tracks) ? res.tracks : []).map((t) => ({
+      const tracks = (Array.isArray(res.tracks) ? res.tracks : []).map((t) => ({
         ...t,
         liked: likedIds.has(t.id),
       }));
+      if (page > 1 && !tracks.length) {
+        state.onlineTracks = prevTracks;
+        state.onlineSearchHasMore = false;
+        renderTracks();
+        showToast("已经是最后一页了");
+        return;
+      }
+      state.onlineSearchQuery = q;
+      state.onlineSearchPage = Number(res.page) || page;
+      state.onlineSearchHasMore = Boolean(res.hasMore);
+      state.onlineTracks = tracks;
       renderTracks();
+      trackListEl.scrollTop = 0;
       if (!state.onlineTracks.length) showToast("未找到匹配歌曲");
     } catch (err) {
       if (seq !== onlineSearchSeq) return;
+      if (page > 1) state.onlineTracks = prevTracks;
       state.onlineLoadingText = "";
       renderTracks();
       showToast(`搜索失败：${err.message}`, true);
@@ -2402,6 +2470,7 @@ async function runOnlineSearch() {
 async function selectOnlinePlaylist(pl, provider = state.onlineProvider) {
   const seq = ++onlineTrackLoadSeq;
   state.activePlaylistId = String(pl.id);
+  resetOnlineSearchPaging();
   try {
     localStorage.setItem(`yoyo_last_playlist_${provider}`, String(pl.id));
   } catch {}
@@ -2684,6 +2753,7 @@ function bindUI() {
       state.onlineTracks = [];
       state.onlinePlaylists = [];
       state.activePlaylistId = "";
+      resetOnlineSearchPaging();
       state.onlineLoadingText = "";
       $("online-playlists").innerHTML = "";
       void refreshOnlineStatus();
@@ -2691,9 +2761,9 @@ function bindUI() {
     });
   });
 
-  $("btn-online-search").addEventListener("click", () => void runOnlineSearch());
+  $("btn-online-search").addEventListener("click", () => void runOnlineSearch(1));
   $("online-search-input").addEventListener("keydown", (e) => {
-    if (e.key === "Enter") void runOnlineSearch();
+    if (e.key === "Enter") void runOnlineSearch(1);
   });
   const lxModal = $("lx-settings-modal");
   let lxDiscovered = [];
@@ -2956,9 +3026,10 @@ function bindUI() {
       showToast(`已切换：${res.activeScript?.name || ""}`);
       if (state.lxPlatform !== prevPlat && $("online-search-input").value.trim()) {
         onlineSearchSeq++;
+        resetOnlineSearchPaging();
         state.onlineTracks = [];
         renderTracks();
-        void runOnlineSearch();
+        void runOnlineSearch(1);
       }
     } catch (err) {
       updateLxUI();
@@ -3000,10 +3071,11 @@ function bindUI() {
       btn.classList.add("active");
       updateLxSummary();
       onlineSearchSeq++;
+      resetOnlineSearchPaging();
       state.onlineTracks = [];
       renderTracks();
       if ($("online-search-input").value.trim()) {
-        void runOnlineSearch();
+        void runOnlineSearch(1);
       }
     });
   });

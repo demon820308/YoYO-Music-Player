@@ -12,6 +12,7 @@ const {
   normalizeQuality,
   buildQualityChain,
   buildMusicInfo,
+  buildLxSearchUrl,
   loadScriptIntoSandbox,
   matchFallbackCandidate,
   decompressBody,
@@ -241,4 +242,59 @@ test('worker thread captures updateAlert and returns lxlyric', async () => {
     mgr.dispose();
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('backup script fallback caps quality attempts to at most 2 per platform', async () => {
+  const { mgr, dir } = makeManager(async () => true);
+  try {
+    const backupScript = `
+      /*!
+       * @name CappedBackup
+       * @version 1.0.0
+       */
+      lx.on(lx.EVENT_NAMES.request, async ({ info }) => {
+        // Chain for preferred=flac is ['flac', '320k', '128k']; returning OK only on 128k proves cap=2 stops before it.
+        if (info.type === '128k') return 'https://93.184.216.34/should-not-try-128k.mp3';
+        throw new Error('no-' + info.type);
+      });
+      lx.send(lx.EVENT_NAMES.inited, {
+        sources: { tx: { name: 'QQ', type: 'music', actions: ['musicUrl'], qualitys: ['128k', '320k', 'flac', 'flac24bit'] } }
+      });
+    `;
+    const brokenPrimary = `
+      /*!
+       * @name BrokenPrimary2
+       * @version 1.0.0
+       */
+      lx.on(lx.EVENT_NAMES.request, async () => { throw new Error('primary-fail'); });
+      lx.send(lx.EVENT_NAMES.inited, {
+        sources: { tx: { name: 'QQ', type: 'music', actions: ['musicUrl'], qualitys: ['flac'] } }
+      });
+    `;
+    await mgr.handleLx('/scripts/import', 'POST', new URLSearchParams(), { code: backupScript, fileName: 'backup.js' });
+    await mgr.handleLx('/scripts/import', 'POST', new URLSearchParams(), { code: brokenPrimary, fileName: 'primary.js' });
+
+    await assert.rejects(
+      () => mgr.handleLx('/audio', 'POST', new URLSearchParams(), {
+        platform: 'tx',
+        nativeId: '003',
+        quality: 'flac',
+      }),
+      /primary-fail/,
+    );
+  } finally {
+    mgr.dispose();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('buildLxSearchUrl computes platform pagination parameters', () => {
+  assert.match(buildLxSearchUrl('wy', '晴天', 30, 1), /limit=30&offset=0/);
+  assert.match(buildLxSearchUrl('wy', '晴天', 30, 2), /limit=30&offset=30/);
+  assert.match(buildLxSearchUrl('kg', '晴天', 30, 3), /page=3&pagesize=30/);
+  assert.match(buildLxSearchUrl('tx', '晴天', 30, 2), /p=2&n=30/);
+  assert.match(buildLxSearchUrl('kw', '晴天', 30, 1), /pn=0&rn=30/);
+  assert.match(buildLxSearchUrl('kw', '晴天', 30, 2), /pn=1&rn=30/);
+  assert.match(buildLxSearchUrl('mg', '晴天', 30, 4), /pageNo=4&pageSize=30/);
+  assert.match(buildLxSearchUrl('wy', '晴天', 30, 0), /offset=0/);
 });

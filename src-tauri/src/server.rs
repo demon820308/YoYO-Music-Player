@@ -1102,13 +1102,14 @@ async fn online_search(
     }
     let q = params.get("q").cloned().unwrap_or_default();
     let limit = params.get("limit").cloned().unwrap_or_else(|| "30".to_string());
+    let page: u32 = params.get("page").and_then(|s| s.parse::<u32>().ok()).unwrap_or(1).max(1);
     let platform = params.get("platform").cloned().unwrap_or_default();
     let q_enc: String = url::form_urlencoded::byte_serialize(q.as_bytes()).collect();
     let p_enc: String = url::form_urlencoded::byte_serialize(platform.as_bytes()).collect();
     let path = if platform.is_empty() {
-        format!("/online/{provider}/search?q={q_enc}&limit={limit}")
+        format!("/online/{provider}/search?q={q_enc}&limit={limit}&page={page}")
     } else {
-        format!("/online/{provider}/search?q={q_enc}&limit={limit}&platform={p_enc}")
+        format!("/online/{provider}/search?q={q_enc}&limit={limit}&page={page}&platform={p_enc}")
     };
     match sidecar_request(&state, Method::GET, &path, None).await {
         Ok((st, val)) => {
@@ -1316,6 +1317,8 @@ async fn try_lx_fallback_audio(
                 }
             }
         }
+        // /online/lxmusic/audio already attempts cross-platform fallback and backups.
+        return None;
     }
     if track.title.trim().is_empty() {
         return None;
