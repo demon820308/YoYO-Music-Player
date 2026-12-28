@@ -675,9 +675,16 @@ async function handleKugou(subpath, method, query, body) {
 const QQ_SESSION_FILE = path.join(SESSIONS_DIR, 'qq-session.json');
 const QQ_AUTH_SESSION_FILE = path.join(SESSIONS_DIR, 'qq-auth-sessions.enc.json');
 const QQ_DEVICE_FILE = path.join(SESSIONS_DIR, 'qq-device.json');
+const QQ_SESSION_REFRESH_INTERVAL_MS = 60 * 60 * 1000;
 let qqSessionState = readJsonFile(QQ_SESSION_FILE, { token: '', secret: '' });
 if (!qqSessionState || typeof qqSessionState !== 'object') qqSessionState = { token: '', secret: '' };
 let qqPendingQrKey = '';
+let qqPendingQrChannel = 'qq';
+let qqRefreshTimer = null;
+let qqRefreshInFlight = null;
+let qqRefreshLastAt = 0;
+let qqRefreshUnsupported = false;
+let qq401CheckInFlight = null;
 let qqAvailable = Boolean(resolvePkgPath('@yakult-green-tea/qq-music-api'));
 let qqPort = 0;
 let qqStartPromise = null;
@@ -857,6 +864,154 @@ async function qqAnonymousSearch(q, limit) {
   return Array.isArray(list) ? list.map(normalizeQqTrack).filter(Boolean) : [];
 }
 
+function stopQqSessionRefresh() {
+  if (qqRefreshTimer) clearInterval(qqRefreshTimer);
+  qqRefreshTimer = null;
+  qqRefreshLastAt = 0;
+}
+
+async function refreshQqSessionOnce() {
+  if (qqRefreshUnsupported || !qqSessionState.token) return;
+  const sent = qqSessionState.token;
+  qqRefreshLastAt = Date.now();
+  try {
+    const resp = await qqFetch('/login/refresh', { method: 'POST' });
+    if (resp.status === 404) {
+      qqRefreshUnsupported = true;
+      return;
+    }
+    if (resp.status >= 200 && resp.status < 300) {
+      const data = resp.json?.data || resp.json;
+      if (data?.rotated === true) {
+        const nextToken = String(data.token || '').trim();
+        if (nextToken && !/[;\s]/.test(nextToken) && qqSessionState.token === sent) {
+          saveQqSessionToken(nextToken);
+        }
+      }
+    }
+  } catch (err) {
+    console.warn('[QQ API] session refresh failed:', err?.message || err);
+  }
+}
+
+function refreshQqSession() {
+  if (!qqRefreshInFlight) {
+    qqRefreshInFlight = refreshQqSessionOnce().finally(() => {
+      qqRefreshInFlight = null;
+    });
+  }
+  return qqRefreshInFlight;
+}
+
+function scheduleQqSessionRefresh() {
+  if (!qqRefreshTimer) {
+    qqRefreshTimer = setInterval(() => {
+      if (!qqSessionState.token) {
+        stopQqSessionRefresh();
+        return;
+      }
+      void refreshQqSession();
+    }, QQ_SESSION_REFRESH_INTERVAL_MS);
+    if (typeof qqRefreshTimer.unref === 'function') qqRefreshTimer.unref();
+  }
+  if (Date.now() - qqRefreshLastAt >= QQ_SESSION_REFRESH_INTERVAL_MS) {
+    void refreshQqSession();
+  }
+}
+
+function verifyQqSessionOn401() {
+  const sent = qqSessionState.token;
+  if (!sent) return Promise.resolve();
+  if (!qq401CheckInFlight) {
+    qq401CheckInFlight = (async () => {
+      try {
+        const resp = await qqFetch('/login/status');
+        if (resp.status === 200 && !parseQqLoginStatus(resp.json).loggedIn && qqSessionState.token === sent) {
+          saveQqSessionToken('');
+          stopQqSessionRefresh();
+        }
+      } catch {
+        // Ignore transient status failures; keep session until confirmed invalid.
+      } finally {
+        qq401CheckInFlight = null;
+      }
+    })();
+  }
+  return qq401CheckInFlight;
+}
+
+function parseQqQrCheckResponse(resp, channel = 'qq') {
+  const d = resp?.json?.data || resp?.json || {};
+  const state = String(d?.state || d?.status || '');
+  const code = Number(d?.code ?? resp?.json?.code);
+  if (state === 'confirmed' || state === 'success' || state === 'authorized' || code === 803 || d?.loggedIn === true) {
+    return { status: 'confirmed', message: '登录成功' };
+  }
+  if (state === 'scanned' || code === 802) {
+    return { status: 'scanned', message: '已扫码，请在手机上确认' };
+  }
+  const hint = d?.failureHint || resp?.json?.failureHint || null;
+  const hintKey = typeof hint?.key === 'string' ? hint.key : '';
+  if (state === 'expired' || code === 800 || hint) {
+    const retryAfterMs = Number(d?.retryAfterMs ?? resp?.json?.retryAfterMs ?? 0) || 0;
+    const upstreamCode = d?.upstreamCode ?? resp?.json?.upstreamCode;
+    const rawMsg = String(hint?.message || d?.message || '').trim();
+    if (hintKey === 'login.rate-limited') {
+      return { status: 'failed', reason: 'rate-limited', retryAfterMs, message: '登录过于频繁，请稍后再试' };
+    }
+    if (hintKey === 'login.wrong-scan-app' && channel !== 'qqmusic') {
+      return {
+        status: 'failed',
+        reason: 'wrong-scan-app',
+        retryAfterMs,
+        message: '扫错了 App，请使用对应客户端扫码或切换到「QQ音乐」通道',
+      };
+    }
+    if (hintKey === 'login.account-banned') {
+      return { status: 'failed', reason: 'account-banned', retryAfterMs, message: '账号状态异常（已被封禁），无法登录' };
+    }
+    if (hintKey === 'login.account-restricted') {
+      return { status: 'failed', reason: 'account-restricted', retryAfterMs, message: '账号登录受限，请在官方客户端确认状态' };
+    }
+    if (hintKey === 'login.account-binding') {
+      return { status: 'failed', reason: 'account-binding', retryAfterMs, message: '账号绑定异常，请在 QQ 音乐 App 内检查登录方式' };
+    }
+    if (hintKey === 'login.device-limit' || /device.*(full|limit)|设备.*(满|上限)/i.test(rawMsg)) {
+      return {
+        status: 'failed',
+        reason: 'device-limit',
+        retryAfterMs,
+        message: '登录设备已达上限，请在 QQ 音乐 App → 设置 → 账号与设备 中移除旧设备',
+      };
+    }
+    if (hintKey === 'login.rejected') {
+      return {
+        status: 'failed',
+        reason: 'rejected',
+        retryAfterMs,
+        message: rawMsg ? `平台拒绝登录：${rawMsg}` : '平台拒绝本次登录，请稍后重试',
+      };
+    }
+    if (code === 800 && upstreamCode !== undefined && !hintKey) {
+      return {
+        status: 'failed',
+        reason: 'retry-later',
+        retryAfterMs,
+        message: `上游要求稍后再试（错误码 ${upstreamCode}）`,
+      };
+    }
+    return { status: 'expired', retryAfterMs, message: '二维码已过期，请刷新' };
+  }
+  return { status: 'waiting', message: String(d?.message || '请使用手机扫码') };
+}
+
+function buildQqQualityChain(requested) {
+  const q = String(requested || '').trim().toLowerCase();
+  if (q === '128' || q === '128k' || q === 'standard') return ['128'];
+  if (q === '320' || q === '320k' || q === 'high' || q === 'hq') return ['320', '128'];
+  return ['flac', '320', '128'];
+}
+
 async function handleQq(subpath, method, query, body) {
   if (subpath === '/status' && method === 'GET') {
     if (!qqSessionState.token) return { loggedIn: false, user: null };
@@ -865,7 +1020,9 @@ async function handleQq(subpath, method, query, body) {
       const parsed = parseQqLoginStatus(resp.json);
       if (!parsed.loggedIn && resp.status === 200) {
         saveQqSessionToken('');
+        stopQqSessionRefresh();
       } else if (parsed.loggedIn && parsed.user) {
+        scheduleQqSessionRefresh();
         try {
           const vipResp = await qqFetch('/user/vip');
           const vipInfo = parseQqVipStatus(vipResp.json);
@@ -896,29 +1053,26 @@ async function handleQq(subpath, method, query, body) {
     if (!qrImg) throw new Error(cData?.message || '生成 QQ 音乐二维码失败');
     const finalKey = String(cData?.key || key);
     qqPendingQrKey = finalKey;
+    qqPendingQrChannel = channel;
     return { key: finalKey, qrImg };
   }
   if (subpath === '/qr/check' && method === 'GET') {
     const key = query.get('key') || '';
     const resp = await qqFetch('/login/qr/check', { query: { key } });
-    const d = resp.json?.data || resp.json;
-    const state = String(d?.state || d?.status || '');
-    const code = Number(d?.code);
-    if (state === 'confirmed' || state === 'success' || state === 'authorized' || code === 803 || d?.loggedIn === true) {
+    const parsed = parseQqQrCheckResponse(resp, qqPendingQrChannel);
+    if (parsed.status === 'confirmed') {
       const token = extractQqSessionToken(resp);
       if (token) saveQqSessionToken(token);
       if (qqPendingQrKey === key) qqPendingQrKey = '';
-      return { status: 'confirmed', message: '登录成功' };
-    }
-    if (state === 'expired' || code === 800) {
+      scheduleQqSessionRefresh();
+    } else if (parsed.status === 'expired' || parsed.status === 'failed') {
       if (qqPendingQrKey === key) qqPendingQrKey = '';
-      return { status: 'expired', message: '二维码已过期，请刷新' };
     }
-    if (state === 'scanned' || code === 802) return { status: 'scanned', message: '已扫码，请在手机上确认' };
-    return { status: 'waiting', message: String(d?.message || '请使用手机扫码') };
+    return parsed;
   }
   if (subpath === '/logout' && method === 'POST') {
     qqPendingQrKey = '';
+    stopQqSessionRefresh();
     if (qqSessionState.token) {
       await qqFetch('/logout').catch(() => {});
       saveQqSessionToken('');
@@ -943,7 +1097,10 @@ async function handleQq(subpath, method, query, body) {
   if (subpath === '/playlists' && method === 'GET') {
     if (!qqSessionState.token) return { playlists: [] };
     const resp = await qqFetch('/user/playlist');
-    if (resp.status === 401) return { playlists: [] };
+    if (resp.status === 401) {
+      void verifyQqSessionOn401();
+      return { playlists: [] };
+    }
     const playlists = [{ id: '__liked__', name: '我喜欢', coverUrl: '', trackCount: 0, meta: { liked: true } }];
     const list = resp.json?.playlist || resp.json?.data?.playlist || resp.json?.items;
     if (Array.isArray(list)) {
@@ -967,12 +1124,14 @@ async function handleQq(subpath, method, query, body) {
     const dirid = query.get('source') || '';
     if (id === '__liked__') {
       const resp = await qqFetch('/user/liked-songs', { query: { limit: 100, offset: 0 } });
+      if (resp.status === 401) void verifyQqSessionOn401();
       const list = resp.json?.songs || resp.json?.items || resp.json?.data?.songs || [];
       return { tracks: (Array.isArray(list) ? list : []).map(normalizeQqTrack).filter(Boolean) };
     }
     const detailQuery = { tid: id, limit: 100, offset: 0 };
     if (/^\d+$/.test(dirid)) detailQuery.dirid = dirid;
     let resp = await qqFetch('/user/playlist-detail', { query: detailQuery }).catch(() => null);
+    if (resp?.status === 401) void verifyQqSessionOn401();
     let list = resp?.json?.songs || resp?.json?.songlist || resp?.json?.items || resp?.json?.data?.songlist || resp?.json?.cdlist?.[0]?.songlist;
     if (!Array.isArray(list) || !list.length) {
       resp = await qqFetch('/getSongListDetail', { query: { disstid: id } }).catch(() => null);
@@ -983,12 +1142,29 @@ async function handleQq(subpath, method, query, body) {
   if (subpath === '/audio' && method === 'POST') {
     const songmid = String(body.songmid || '');
     if (!songmid) throw new Error('缺少 QQ songmid');
-    for (const quality of ['320', '128']) {
+    for (const quality of buildQqQualityChain(body.quality)) {
       const resp = await qqFetch('/getMusicPlay', { query: { songmid, quality, mediaId: songmid } });
+      if (resp.status === 401) void verifyQqSessionOn401();
       const data = resp.json?.data || resp.json;
-      const entry = data?.playUrl?.[songmid] || data?.[songmid] || data;
-      const u = typeof entry?.url === 'string' ? entry.url : '';
-      if (u) return { url: u };
+      // Only accept the entry matching songmid so batch responses cannot substitute another song.
+      let entry = null;
+      if (data?.playUrl && typeof data.playUrl === 'object') {
+        entry = data.playUrl[songmid] || null;
+      } else if (data && Object.prototype.hasOwnProperty.call(data, songmid)) {
+        entry = data[songmid];
+      } else if (typeof data?.url === 'string') {
+        entry = data;
+      }
+      const u = typeof entry?.url === 'string' ? entry.url.trim() : '';
+      if (u) {
+        const isPreview = entry.preview === true || entry.isPreview === true;
+        return {
+          url: u,
+          quality: quality === 'flac' ? 'flac' : `${quality}k`,
+          platform: 'tx',
+          ...(isPreview ? { preview: true } : {}),
+        };
+      }
     }
     throw new Error('未能获取 QQ 音乐播放地址（可能需要登录或绿钻 VIP）');
   }
@@ -1303,6 +1479,8 @@ module.exports = {
   extractQqSessionToken,
   parseQqLoginStatus,
   parseQqVipStatus,
+  parseQqQrCheckResponse,
+  buildQqQualityChain,
   normalizeQqTrack,
   normalizeNeteaseTrack,
   normalizeKugouTrack,

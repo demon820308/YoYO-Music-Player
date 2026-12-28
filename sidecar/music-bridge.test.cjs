@@ -243,3 +243,57 @@ test('VIP metadata: parseQqVipStatus and track normalizers expose vip/paid flags
   assert.equal(kgVip.vip, true);
   assert.equal(kgFree.vip, false);
 });
+
+test('QQ: buildQqQualityChain supports flac fallback chain', () => {
+  assert.deepEqual(bridge.buildQqQualityChain('flac24bit'), ['flac', '320', '128']);
+  assert.deepEqual(bridge.buildQqQualityChain('flac'), ['flac', '320', '128']);
+  assert.deepEqual(bridge.buildQqQualityChain('320k'), ['320', '128']);
+  assert.deepEqual(bridge.buildQqQualityChain('128k'), ['128']);
+  assert.deepEqual(bridge.buildQqQualityChain(''), ['flac', '320', '128']);
+  assert.deepEqual(bridge.buildQqQualityChain(undefined), ['flac', '320', '128']);
+});
+
+test('QQ: parseQqQrCheckResponse classifies hints, cooldowns, and channels accurately', () => {
+  assert.equal(bridge.parseQqQrCheckResponse({ json: { code: 803 } }).status, 'confirmed');
+  assert.equal(bridge.parseQqQrCheckResponse({ json: { code: 802 } }).status, 'scanned');
+  assert.equal(bridge.parseQqQrCheckResponse({ json: { code: 800 } }).status, 'expired');
+
+  const rateLimited = bridge.parseQqQrCheckResponse({
+    json: { code: 800, retryAfterMs: 15000, failureHint: { key: 'login.rate-limited', message: 'too fast' } },
+  });
+  assert.equal(rateLimited.status, 'failed');
+  assert.equal(rateLimited.reason, 'rate-limited');
+  assert.equal(rateLimited.retryAfterMs, 15000);
+
+  const wrongAppQq = bridge.parseQqQrCheckResponse(
+    { json: { code: 800, failureHint: { key: 'login.wrong-scan-app' } } },
+    'qq'
+  );
+  assert.equal(wrongAppQq.status, 'failed');
+  assert.equal(wrongAppQq.reason, 'wrong-scan-app');
+
+  const wrongAppUnified = bridge.parseQqQrCheckResponse(
+    { json: { code: 800, failureHint: { key: 'login.wrong-scan-app' } } },
+    'qqmusic'
+  );
+  assert.equal(wrongAppUnified.status, 'expired');
+
+  const banned = bridge.parseQqQrCheckResponse({
+    json: { code: 800, failureHint: { key: 'login.account-banned' } },
+  });
+  assert.equal(banned.status, 'failed');
+  assert.equal(banned.reason, 'account-banned');
+
+  const deviceLimit = bridge.parseQqQrCheckResponse({
+    json: { code: 800, failureHint: { key: 'login.device-limit' } },
+  });
+  assert.equal(deviceLimit.status, 'failed');
+  assert.equal(deviceLimit.reason, 'device-limit');
+
+  const retryLater = bridge.parseQqQrCheckResponse({
+    json: { code: 800, upstreamCode: 2001, retryAfterMs: 5000 },
+  });
+  assert.equal(retryLater.status, 'failed');
+  assert.equal(retryLater.reason, 'retry-later');
+  assert.equal(retryLater.retryAfterMs, 5000);
+});

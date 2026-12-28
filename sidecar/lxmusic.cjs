@@ -3,6 +3,7 @@
 // Sandboxed LX Music (洛雪自定义源) runtime & 4-platform public catalog search.
 // Zero external npm dependencies: uses Node built-ins only.
 const vm = require('vm');
+const { Worker } = require('worker_threads');
 const crypto = require('crypto');
 const zlib = require('zlib');
 const fs = require('fs');
@@ -22,9 +23,36 @@ const LX_SOURCES_README_URLS = [
   'https://raw.githubusercontent.com/pdone/lx-music-source/main/README.md',
 ];
 const LX_MS_PAGE_URL = 'https://lx-ms.pages.dev/';
-const SUPPORTED_PLATFORMS = ['wy', 'tx', 'kg', 'kw'];
-const LX_QUALITIES = ['128k', '320k', 'flac', 'flac24bit'];
+const SUPPORTED_PLATFORMS = ['wy', 'tx', 'kg', 'kw', 'mg'];
+const LX_QUALITIES = ['128k', '192k', '320k', 'flac', 'flac24bit'];
+const QUALITY_ALIAS_MAP = {
+  '128k': '128k',
+  '192k': '192k',
+  '320k': '320k',
+  flac: 'flac',
+  flac24bit: 'flac24bit',
+  '24bit': 'flac24bit',
+  hires: 'flac24bit',
+  atmos: 'flac24bit',
+  atmos_plus: 'flac24bit',
+  master: 'flac24bit',
+};
 const BROWSER_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+
+function normalizeQuality(raw) {
+  const key = String(raw || '').trim().toLowerCase();
+  return QUALITY_ALIAS_MAP[key] || '';
+}
+
+function refererForUrl(rawUrl) {
+  const u = String(rawUrl || '').toLowerCase();
+  if (u.includes('126.net') || u.includes('163.com')) return 'https://music.163.com/';
+  if (u.includes('qq.com') || u.includes('gtimg.cn') || u.includes('qpic.cn')) return 'https://y.qq.com/';
+  if (u.includes('kugou.com')) return 'https://www.kugou.com/';
+  if (u.includes('kuwo.cn')) return 'https://www.kuwo.cn/';
+  if (u.includes('migu.cn') || u.includes('migu.com')) return 'https://music.migu.cn/';
+  return '';
+}
 
 // ============================================================================
 // SSRF Egress Guard
@@ -92,29 +120,81 @@ async function assertSafePublicUrl(rawUrl) {
   return u;
 }
 
-function safeFetchRaw(targetUrl, { method = 'GET', headers = {}, body = null, timeoutMs = 15000, redirects = 0 } = {}) {
+function decompressBody(raw, contentEncoding) {
+  const enc = String(contentEncoding || '').trim().toLowerCase();
+  if (!enc || !raw.length) return raw;
+  try {
+    if (enc === 'gzip' || enc === 'x-gzip') return zlib.gunzipSync(raw);
+    if (enc === 'br') return zlib.brotliDecompressSync(raw);
+    if (enc === 'deflate') {
+      try {
+        return zlib.inflateSync(raw);
+      } catch {
+        return zlib.inflateRawSync(raw);
+      }
+    }
+  } catch {
+    return raw;
+  }
+  return raw;
+}
+
+function encodeFormData(formData) {
+  const boundary = '----YoYoLxBoundary' + crypto.randomBytes(8).toString('hex');
+  const parts = [];
+  for (const [k, v] of Object.entries(formData)) {
+    if (v === undefined || v === null) continue;
+    const header = `--${boundary}\r\nContent-Disposition: form-data; name="${String(k).replace(/"/g, '')}"\r\n\r\n`;
+    parts.push(Buffer.from(header, 'utf8'));
+    if (Buffer.isBuffer(v)) parts.push(v);
+    else if (v instanceof Uint8Array || ArrayBuffer.isView(v)) parts.push(Buffer.from(v.buffer, v.byteOffset, v.byteLength));
+    else parts.push(Buffer.from(String(v), 'utf8'));
+    parts.push(Buffer.from('\r\n', 'utf8'));
+  }
+  parts.push(Buffer.from(`--${boundary}--\r\n`, 'utf8'));
+  return {
+    body: Buffer.concat(parts),
+    contentType: `multipart/form-data; boundary=${boundary}`,
+  };
+}
+
+function safeFetchRaw(targetUrl, { method = 'GET', headers = {}, body = null, timeoutMs = 15000, redirects = 0, maxRedirects = MAX_REDIRECTS, signal = null } = {}) {
   return new Promise(async (resolve, reject) => {
+    if (signal?.aborted) return reject(new Error('request aborted'));
     let u;
     try {
       u = await assertSafePublicUrl(targetUrl);
     } catch (err) {
       return reject(err);
     }
+    if (signal?.aborted) return reject(new Error('request aborted'));
     const lib = u.protocol === 'https:' ? https : http;
     const reqHeaders = { ...headers };
     if (body !== null && body !== undefined) {
       reqHeaders['Content-Length'] = String(Buffer.byteLength(body));
     }
+    let settled = false;
+    const onAbort = () => {
+      if (!settled) req.destroy(new Error('request aborted'));
+    };
+    const cleanup = () => {
+      if (signal) signal.removeEventListener('abort', onAbort);
+    };
     const req = lib.request(u, { method, headers: reqHeaders, timeout: timeoutMs }, (res) => {
       const code = res.statusCode || 0;
       const loc = res.headers.location;
-      if ([301, 302, 303, 307, 308].includes(code) && loc) {
+      if ([301, 302, 303, 307, 308].includes(code) && loc && maxRedirects > 0) {
         res.resume();
-        if (redirects >= MAX_REDIRECTS) return reject(new Error('重定向次数过多'));
+        cleanup();
+        if (redirects >= maxRedirects) {
+          settled = true;
+          return reject(new Error('重定向次数过多'));
+        }
         let nextUrl;
         try {
           nextUrl = new URL(loc, u).toString();
         } catch {
+          settled = true;
           return reject(new Error('无效的重定向地址'));
         }
         const nextHeaders = { ...headers };
@@ -128,7 +208,8 @@ function safeFetchRaw(targetUrl, { method = 'GET', headers = {}, body = null, ti
         } catch {}
         const nextMethod = code === 303 ? 'GET' : method;
         const nextBody = nextMethod === 'GET' ? null : body;
-        return resolve(safeFetchRaw(nextUrl, { method: nextMethod, headers: nextHeaders, body: nextBody, timeoutMs, redirects: redirects + 1 }));
+        settled = true;
+        return resolve(safeFetchRaw(nextUrl, { method: nextMethod, headers: nextHeaders, body: nextBody, timeoutMs, redirects: redirects + 1, maxRedirects, signal }));
       }
       const chunks = [];
       let total = 0;
@@ -141,21 +222,34 @@ function safeFetchRaw(targetUrl, { method = 'GET', headers = {}, body = null, ti
         chunks.push(chunk);
       });
       res.on('end', () => {
+        cleanup();
+        if (settled) return;
+        settled = true;
         const flatHeaders = {};
         for (const [k, v] of Object.entries(res.headers || {})) {
           if (Array.isArray(v)) flatHeaders[k.toLowerCase()] = v.join(', ');
           else if (v !== undefined) flatHeaders[k.toLowerCase()] = String(v);
         }
+        const raw = decompressBody(Buffer.concat(chunks), flatHeaders['content-encoding']);
+        if (flatHeaders['content-encoding'] && raw !== undefined) {
+          delete flatHeaders['content-encoding'];
+        }
         resolve({
           statusCode: code,
           statusMessage: res.statusMessage || '',
           headers: flatHeaders,
-          raw: Buffer.concat(chunks),
+          raw,
         });
       });
     });
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
     req.on('timeout', () => req.destroy(new Error('请求超时')));
-    req.on('error', reject);
+    req.on('error', (err) => {
+      cleanup();
+      if (settled) return;
+      settled = true;
+      reject(err);
+    });
     if (body !== null && body !== undefined) req.write(body);
     req.end();
   });
@@ -190,14 +284,22 @@ function sanitizeSources(rawSources) {
     const key = String(k).toLowerCase();
     if (!SUPPORTED_PLATFORMS.includes(key)) continue;
     const rawQ = Array.isArray(v?.qualitys) ? v.qualitys : (Array.isArray(v?.quality) ? v.quality : []);
-    const qualitys = rawQ
-      .map((q) => String(q).toLowerCase())
-      .filter((q) => LX_QUALITIES.includes(q));
+    const rawQualityMap = {};
+    const qualitys = [];
+    for (const item of rawQ) {
+      const rawToken = String(item || '').trim().toLowerCase();
+      const canon = normalizeQuality(rawToken);
+      if (!canon) continue;
+      if (!qualitys.includes(canon)) qualitys.push(canon);
+      // Prefer exact canonical token if the script declared it; otherwise keep the script's alias (e.g. "24bit").
+      if (!rawQualityMap[canon] || rawToken === canon) rawQualityMap[canon] = rawToken;
+    }
     out[key] = {
       name: String(v?.name || key),
       type: String(v?.type || 'music'),
       actions: Array.isArray(v?.actions) ? v.actions.map(String) : ['musicUrl'],
-      qualitys: qualitys.length ? [...new Set(qualitys)] : ['128k'],
+      qualitys: qualitys.length ? qualitys : ['128k'],
+      rawQualityMap,
     };
   }
   return out;
@@ -255,7 +357,7 @@ function createSandboxRequest() {
   return (url, optionsOrCb, maybeCb) => {
     const opts = optionsOrCb && typeof optionsOrCb === 'object' ? optionsOrCb : {};
     const cb = typeof optionsOrCb === 'function' ? optionsOrCb : maybeCb;
-    let aborted = false;
+    const ac = new AbortController();
     let settled = false;
     const finish = (...args) => {
       if (settled) return;
@@ -281,25 +383,39 @@ function createSandboxRequest() {
       if (!Object.keys(headers).some((k) => k.toLowerCase() === 'content-type')) {
         headers['content-type'] = 'application/x-www-form-urlencoded';
       }
+    } else if (opts.formData && typeof opts.formData === 'object') {
+      const encoded = encodeFormData(opts.formData);
+      body = encoded.body;
+      if (!Object.keys(headers).some((k) => k.toLowerCase() === 'content-type')) {
+        headers['content-type'] = encoded.contentType;
+      }
     } else if (opts.body !== undefined && opts.body !== null) {
       if (typeof opts.body === 'string') body = Buffer.from(opts.body, 'utf8');
-      else if (Buffer.isBuffer(opts.body) || opts.body instanceof Uint8Array) body = Buffer.from(opts.body);
-      else {
+      else if (Buffer.isBuffer(opts.body) || opts.body instanceof Uint8Array || ArrayBuffer.isView(opts.body)) {
+        body = Buffer.from(opts.body.buffer, opts.body.byteOffset, opts.body.byteLength);
+      } else {
         body = Buffer.from(JSON.stringify(opts.body), 'utf8');
         if (!Object.keys(headers).some((k) => k.toLowerCase() === 'content-type')) {
           headers['content-type'] = 'application/json';
         }
       }
     }
+    const maxRedirects = opts.follow_max !== undefined && Number.isFinite(Number(opts.follow_max))
+      ? Math.max(0, Math.min(MAX_REDIRECTS, Math.floor(Number(opts.follow_max))))
+      : MAX_REDIRECTS;
+    const isBinary = opts.binary === true;
     const timeoutMs = Number.isFinite(opts.timeout) && opts.timeout > 0 ? Math.min(30000, Number(opts.timeout)) : 15000;
-    safeFetchRaw(String(url), { method, headers, body, timeoutMs })
+    safeFetchRaw(String(url), { method, headers, body, timeoutMs, maxRedirects, signal: ac.signal })
       .then((res) => {
-        if (aborted) return;
-        const text = res.raw.toString('utf8');
-        let parsed = text;
-        try {
-          parsed = JSON.parse(text);
-        } catch {}
+        if (ac.signal.aborted) return;
+        let parsed = res.raw;
+        if (!isBinary) {
+          const text = res.raw.toString('utf8');
+          parsed = text;
+          try {
+            parsed = JSON.parse(text);
+          } catch {}
+        }
         finish(
           null,
           {
@@ -316,118 +432,133 @@ function createSandboxRequest() {
       .catch((err) => finish(err instanceof Error ? err : new Error(String(err))));
 
     return () => {
-      aborted = true;
+      ac.abort();
       finish(new Error('request aborted'));
     };
   };
 }
 
 async function loadScriptIntoSandbox(scriptRecord, timeoutMs = 8000) {
-  const EVENT_NAMES = { inited: 'inited', request: 'request', updateAlert: 'updateAlert' };
-  const handlers = new Map();
+  const sandboxRequest = createSandboxRequest();
+  const activeHttp = new Map();
+  const pendingCalls = new Map();
+  let nextCallId = 1;
   let declared = null;
+  let hasRequestHandler = false;
   let inited = false;
   let failure = null;
+  let updateAlert = null;
+  let disposed = false;
   let wake = () => {};
   const ready = new Promise((resolve) => {
     wake = resolve;
   });
 
-  const lx = {
-    version: '2.0.0',
-    env: 'desktop',
-    currentScriptInfo: {
-      name: scriptRecord.name,
-      description: scriptRecord.description || '',
-      version: scriptRecord.version || '',
-      author: scriptRecord.author || '',
-      homepage: scriptRecord.homepage || '',
-      rawScript: scriptRecord.code,
-    },
-    EVENT_NAMES,
-    request: createSandboxRequest(),
-    on(event, handler) {
-      if (typeof handler === 'function') {
-        const key = String(event);
-        const list = handlers.get(key) || [];
-        list.push(handler);
-        handlers.set(key, list);
-      }
-      return Promise.resolve();
-    },
-    send(event, data) {
-      if (event === EVENT_NAMES.inited) {
-        declared = data?.sources ?? null;
-        inited = true;
-        wake();
-      }
-      return Promise.resolve();
-    },
-    utils: createLxUtils(),
-  };
-
-  const activeTimers = new Set();
-  const safeSetTimeout = (fn, delay, ...args) => {
-    const id = setTimeout(() => {
-      activeTimers.delete(id);
-      try {
-        if (typeof fn === 'function') fn(...args);
-      } catch {}
-    }, delay);
-    activeTimers.add(id);
-    return id;
-  };
-  const safeClearTimeout = (id) => {
-    activeTimers.delete(id);
-    clearTimeout(id);
-  };
-  const dispose = () => {
-    for (const id of activeTimers) clearTimeout(id);
-    activeTimers.clear();
-  };
-
-  const sandbox = {
-    lx,
-    Buffer,
-    console: {
-      log: () => {},
-      info: () => {},
-      warn: () => {},
-      error: () => {},
-    },
-    URL,
-    URLSearchParams,
-    TextEncoder,
-    TextDecoder,
-    setTimeout: safeSetTimeout,
-    clearTimeout: safeClearTimeout,
-    atob: (s) => Buffer.from(String(s), 'base64').toString('binary'),
-    btoa: (s) => Buffer.from(String(s), 'binary').toString('base64'),
-  };
-  sandbox.globalThis = sandbox;
-  sandbox.window = sandbox;
-  sandbox.self = sandbox;
-
-  const ctx = vm.createContext(sandbox, {
-    codeGeneration: { strings: true, wasm: false },
+  const worker = new Worker(path.join(__dirname, 'lx-worker.cjs'), {
+    workerData: { scriptRecord },
   });
 
-  try {
-    const fn = vm.runInContext(`(function(){"use strict";\n${scriptRecord.code}\n})`, ctx, {
-      filename: `${scriptRecord.name || 'lx-script'}.js`,
-      timeout: 5000,
-    });
-    const returned = fn();
-    if (returned && typeof returned.then === 'function') {
-      returned.then(undefined, (err) => {
-        failure = err instanceof Error ? err.message : String(err);
-        wake();
-      });
+  const dispose = () => {
+    if (disposed) return;
+    disposed = true;
+    for (const cancel of activeHttp.values()) {
+      try {
+        cancel();
+      } catch {}
     }
-  } catch (err) {
-    dispose();
-    throw new Error(`脚本执行出错: ${err instanceof Error ? err.message : String(err)}`);
-  }
+    activeHttp.clear();
+    for (const p of pendingCalls.values()) {
+      clearTimeout(p.timer);
+      p.reject(new Error('脚本已卸载'));
+    }
+    pendingCalls.clear();
+    worker.terminate().catch(() => {});
+  };
+
+  worker.on('message', (msg) => {
+    if (!msg || typeof msg !== 'object') return;
+    if (msg.type === 'inited') {
+      declared = msg.sources ?? null;
+      hasRequestHandler = Boolean(msg.hasRequestHandler);
+      inited = true;
+      wake();
+      return;
+    }
+    if (msg.type === 'updateAlert') {
+      updateAlert = {
+        log: String(msg.data?.log || ''),
+        updateUrl: String(msg.data?.updateUrl || ''),
+      };
+      return;
+    }
+    if (msg.type === 'error') {
+      if (!inited) {
+        failure = String(msg.err || '脚本执行出错');
+        wake();
+      }
+      return;
+    }
+    if (msg.type === 'http') {
+      const { reqId, url, opts } = msg;
+      const isBinary = Boolean(opts && opts.binary === true);
+      const cancel = sandboxRequest(url, opts || {}, (err, resp, body) => {
+        activeHttp.delete(reqId);
+        if (disposed) return;
+        try {
+          worker.postMessage({
+            type: 'http-res',
+            reqId,
+            isBinary,
+            err: err ? (err.message || String(err)) : null,
+            resp: err ? null : resp,
+            body: err ? null : body,
+          });
+        } catch {}
+      });
+      activeHttp.set(reqId, cancel);
+      return;
+    }
+    if (msg.type === 'http-cancel') {
+      const cancel = activeHttp.get(msg.reqId);
+      if (cancel) {
+        activeHttp.delete(msg.reqId);
+        try {
+          cancel();
+        } catch {}
+      }
+      return;
+    }
+    if (msg.type === 'call-res') {
+      const entry = pendingCalls.get(msg.callId);
+      if (!entry) return;
+      pendingCalls.delete(msg.callId);
+      clearTimeout(entry.timer);
+      if (msg.err) entry.reject(new Error(String(msg.err)));
+      else entry.resolve(msg.result);
+    }
+  });
+
+  worker.on('error', (err) => {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (!inited) {
+      failure = msg;
+      wake();
+    }
+    for (const p of pendingCalls.values()) {
+      clearTimeout(p.timer);
+      p.reject(new Error(`脚本线程异常: ${msg}`));
+    }
+    pendingCalls.clear();
+  });
+
+  worker.on('exit', () => {
+    if (!inited) wake();
+    for (const p of pendingCalls.values()) {
+      clearTimeout(p.timer);
+      p.reject(new Error('脚本线程已退出'));
+    }
+    pendingCalls.clear();
+  });
 
   let timer;
   await Promise.race([
@@ -442,62 +573,39 @@ async function loadScriptIntoSandbox(scriptRecord, timeoutMs = 8000) {
     dispose();
     throw new Error(failure ? `脚本初始化失败: ${failure}` : '脚本未调用 lx.send("inited")');
   }
-  const reqHandlers = handlers.get(EVENT_NAMES.request) || [];
-  if (!reqHandlers.length) {
+  if (!hasRequestHandler) {
     dispose();
     throw new Error('脚本未注册 lx.on("request") 回调');
   }
   const sources = sanitizeSources(declared);
   if (!Object.keys(sources).length) {
     dispose();
-    throw new Error('脚本未声明支持的音源平台（wy/tx/kg/kw）');
+    throw new Error('脚本未声明支持的音源平台（wy/tx/kg/kw/mg）');
   }
 
   return {
     sources,
     dispose,
-    async call(payload, callTimeoutMs = 15000) {
-      let lastErr = new Error('脚本未返回播放地址');
-      for (const handler of reqHandlers) {
+    getUpdateAlert: () => updateAlert,
+    call(payload, callTimeoutMs = 15000) {
+      if (disposed) return Promise.reject(new Error('脚本已卸载'));
+      const callId = nextCallId++;
+      return new Promise((resolve, reject) => {
+        const t = setTimeout(() => {
+          if (pendingCalls.has(callId)) {
+            pendingCalls.delete(callId);
+            reject(new Error('脚本响应超时'));
+          }
+        }, callTimeoutMs + 500);
+        pendingCalls.set(callId, { resolve, reject, timer: t });
         try {
-          const result = await new Promise((resolve, reject) => {
-            let settled = false;
-            const t = setTimeout(() => {
-              if (!settled) {
-                settled = true;
-                reject(new Error('脚本响应超时'));
-              }
-            }, callTimeoutMs);
-            const done = (err, val) => {
-              if (settled) return;
-              settled = true;
-              clearTimeout(t);
-              if (err) reject(err instanceof Error ? err : new Error(String(err)));
-              else resolve(val);
-            };
-            let ret;
-            try {
-              ret = handler(payload, done);
-            } catch (err) {
-              return done(err);
-            }
-            if (ret && typeof ret.then === 'function') {
-              ret.then(
-                (v) => {
-                  if (v !== undefined && v !== null) done(null, v);
-                },
-                (e) => done(e),
-              );
-            } else if (ret !== undefined) {
-              done(null, ret);
-            }
-          });
-          if (result !== undefined && result !== null) return result;
+          worker.postMessage({ type: 'call', callId, payload, callTimeoutMs });
         } catch (err) {
-          lastErr = err;
+          pendingCalls.delete(callId);
+          clearTimeout(t);
+          reject(err instanceof Error ? err : new Error(String(err)));
         }
-      }
-      throw lastErr;
+      });
     },
   };
 }
@@ -564,9 +672,28 @@ async function catalogFetchJson(url, referer = '') {
   return parsed;
 }
 
-function makeLxTrack(platform, nativeId, { title, artist, album, duration, coverUrl, songId = '', albumId = '', albumMid = '', mediaMid = '', audioId = '' }, makeTrackId) {
+function makeLxTrack(
+  platform,
+  nativeId,
+  {
+    title,
+    artist,
+    album,
+    duration,
+    coverUrl,
+    songId = '',
+    albumId = '',
+    albumMid = '',
+    mediaMid = '',
+    audioId = '',
+    qualities = [],
+    hashes = null,
+  },
+  makeTrackId,
+) {
   const cleanId = String(nativeId || '').trim();
   if (!cleanId || !title) return null;
+  const cleanQualities = [...new Set((Array.isArray(qualities) ? qualities : []).map(normalizeQuality).filter(Boolean))];
   return {
     id: makeTrackId('lxmusic', `${platform}:${cleanId}`),
     source: 'lxmusic',
@@ -584,6 +711,8 @@ function makeLxTrack(platform, nativeId, { title, artist, album, duration, cover
       albumMid: String(albumMid || ''),
       mediaMid: String(mediaMid || ''),
       audioId: String(audioId || ''),
+      qualities: cleanQualities,
+      ...(hashes && typeof hashes === 'object' ? { hashes } : {}),
       title: stripTags(title),
       artist: stripTags(artist),
       album: stripTags(album),
@@ -597,6 +726,33 @@ async function searchLxSongs(platform, query, limit, makeTrackId) {
   const q = String(query || '').trim();
   if (!q) return [];
   const lim = Math.min(50, Math.max(1, Number(limit) || 30));
+  if (platform === 'all') {
+    const perPlat = Math.max(4, Math.ceil(lim / 3));
+    const lists = await Promise.all(
+      SUPPORTED_PLATFORMS.map(async (plat) => {
+        try {
+          return await withTimeout(searchLxSongs(plat, q, perPlat, makeTrackId), 6000, '搜索超时');
+        } catch {
+          return [];
+        }
+      }),
+    );
+    const merged = [];
+    const seen = new Set();
+    const maxLen = lists.reduce((m, l) => Math.max(m, l.length), 0);
+    for (let i = 0; i < maxLen && merged.length < lim; i += 1) {
+      for (const list of lists) {
+        const item = list[i];
+        if (!item) continue;
+        const key = `${normalizeMatchText(item.title)}|${normalizeMatchText(item.artist)}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        merged.push(item);
+        if (merged.length >= lim) break;
+      }
+    }
+    return merged;
+  }
   const enc = encodeURIComponent(q);
 
   if (platform === 'wy') {
@@ -607,8 +763,13 @@ async function searchLxSongs(platform, query, limit, makeTrackId) {
     const list = json?.result?.songs;
     if (!Array.isArray(list)) return [];
     return list
-      .map((s) =>
-        makeLxTrack(
+      .map((s) => {
+        const qualities = [];
+        if (s.l || s.m) qualities.push('128k');
+        if (s.h) qualities.push('320k');
+        if (s.sq) qualities.push('flac');
+        if (s.hr) qualities.push('flac24bit');
+        return makeLxTrack(
           'wy',
           s.id,
           {
@@ -618,10 +779,11 @@ async function searchLxSongs(platform, query, limit, makeTrackId) {
             duration: Number(s.dt || s.duration || 0) / 1000,
             coverUrl: normalizeCover(s.al?.picUrl || s.album?.picUrl),
             albumId: s.al?.id || s.album?.id || '',
+            qualities,
           },
           makeTrackId,
-        ),
-      )
+        );
+      })
       .filter(Boolean);
   }
 
@@ -633,7 +795,17 @@ async function searchLxSongs(platform, query, limit, makeTrackId) {
     if (!Array.isArray(list)) return [];
     return list
       .map((s) => {
-        const hash = String(s.hash || s.sqhash || s.hqhash || '').toLowerCase();
+        const h128 = String(s.hash || '').trim().toLowerCase();
+        const h320 = String(s['320hash'] || s.hqhash || '').trim().toLowerCase();
+        const hFlac = String(s.sqhash || '').trim().toLowerCase();
+        const h24 = String(s.highhash || '').trim().toLowerCase();
+        const hash = h128 || h320 || hFlac || h24;
+        const hashes = {};
+        const qualities = [];
+        if (h128) { hashes['128k'] = h128; qualities.push('128k'); }
+        if (h320) { hashes['320k'] = h320; qualities.push('320k'); }
+        if (hFlac) { hashes.flac = hFlac; qualities.push('flac'); }
+        if (h24) { hashes.flac24bit = h24; qualities.push('flac24bit'); }
         const fn = stripTags(s.filename || '');
         const splitIdx = fn.indexOf(' - ');
         const fallbackArtist = splitIdx > 0 ? fn.slice(0, splitIdx) : '';
@@ -649,6 +821,8 @@ async function searchLxSongs(platform, query, limit, makeTrackId) {
             coverUrl: normalizeCover(s.img || s.album_img || s.trans_param?.union_cover),
             albumId: s.album_id || '',
             audioId: s.album_audio_id || '',
+            qualities,
+            hashes,
           },
           makeTrackId,
         );
@@ -667,6 +841,12 @@ async function searchLxSongs(platform, query, limit, makeTrackId) {
       .map((s) => {
         const mid = String(s.songmid || s.mid || '');
         const albummid = String(s.albummid || s.album?.mid || '');
+        const f = s.file || {};
+        const qualities = [];
+        if (Number(s.size128 || f.size_128mp3 || 0) > 0) qualities.push('128k');
+        if (Number(s.size320 || f.size_320mp3 || 0) > 0) qualities.push('320k');
+        if (Number(s.sizeflac || f.size_flac || 0) > 0) qualities.push('flac');
+        if (Number(s.sizehires || f.size_hires || 0) > 0) qualities.push('flac24bit');
         return makeLxTrack(
           'tx',
           mid || s.songid,
@@ -680,6 +860,7 @@ async function searchLxSongs(platform, query, limit, makeTrackId) {
             albumId: s.albumid || '',
             albumMid: albummid,
             mediaMid: s.strMediaMid || s.media_mid || mid,
+            qualities,
           },
           makeTrackId,
         );
@@ -696,6 +877,12 @@ async function searchLxSongs(platform, query, limit, makeTrackId) {
     return list
       .map((s) => {
         const rid = String(s.MUSICRID || '').replace(/^MUSIC_/i, '');
+        const minfo = String(s.N_MINFO || s.MINFO || '').toLowerCase();
+        const qualities = [];
+        if (minfo.includes('128kmp3')) qualities.push('128k');
+        if (minfo.includes('320kmp3')) qualities.push('320k');
+        if (minfo.includes('2000kflac')) qualities.push('flac');
+        if (minfo.includes('4000kflac') || minfo.includes('2000kape')) qualities.push('flac24bit');
         return makeLxTrack(
           'kw',
           rid,
@@ -706,6 +893,46 @@ async function searchLxSongs(platform, query, limit, makeTrackId) {
             duration: Number(s.DURATION || 0),
             coverUrl: normalizeKuwoCover(s.web_albumpic_short || s.hts_MVPIC || s.ALBUMPIC || ''),
             albumId: s.ALBUMID || '',
+            qualities,
+          },
+          makeTrackId,
+        );
+      })
+      .filter(Boolean);
+  }
+
+  if (platform === 'mg') {
+    const json = await catalogFetchJson(
+      `https://pd.musicapp.migu.cn/MIGUM3.0/v1.0/content/search_all.do?text=${enc}&pageNo=1&pageSize=${lim}&searchSwitch=%7B%22song%22%3A1%7D`,
+      'https://music.migu.cn/',
+    );
+    const list = json?.songResultData?.result;
+    if (!Array.isArray(list)) return [];
+    return list
+      .map((s) => {
+        const cid = String(s.copyrightId || s.id || '');
+        const formats = Array.isArray(s.newRateFormats) ? s.newRateFormats : (Array.isArray(s.rateFormats) ? s.rateFormats : []);
+        const qualities = [];
+        for (const fmt of formats) {
+          const ft = String(fmt?.formatType || '').toUpperCase();
+          if (ft === 'PQ') qualities.push('128k');
+          else if (ft === 'HQ') qualities.push('320k');
+          else if (ft === 'SQ') qualities.push('flac');
+          else if (ft === 'ZQ' || ft === 'ZQ24') qualities.push('flac24bit');
+        }
+        const img = Array.isArray(s.imgItems) ? (s.imgItems[s.imgItems.length - 1]?.img || s.imgItems[0]?.img || '') : '';
+        return makeLxTrack(
+          'mg',
+          cid,
+          {
+            title: s.name || '',
+            artist: (s.singers || []).map((a) => a.name).filter(Boolean).join(' / '),
+            album: (s.albums || [])[0]?.name || '',
+            duration: Number(s.duration || 0),
+            coverUrl: normalizeCover(img),
+            songId: String(s.id || cid),
+            albumId: (s.albums || [])[0]?.id || '',
+            qualities,
           },
           makeTrackId,
         );
@@ -716,13 +943,27 @@ async function searchLxSongs(platform, query, limit, makeTrackId) {
   throw new Error(`不支持的搜索平台: ${platform}`);
 }
 
-function buildMusicInfo(meta) {
+function buildMusicInfo(meta, quality = '') {
   const platform = String(meta.platform || '');
   const nativeId = String(meta.nativeId || '');
   const dur = Math.max(0, Math.round(Number(meta.duration) || 0));
   const mm = String(Math.floor(dur / 60)).padStart(2, '0');
   const ss = String(dur % 60).padStart(2, '0');
   const singer = String(meta.artist || '');
+  const kgHash = platform === 'kg'
+    ? String((quality && meta.hashes?.[quality]) || meta.hashes?.['128k'] || nativeId)
+    : '';
+  const qualities = Array.isArray(meta.qualities) ? meta.qualities : [];
+  const _qualitys = {};
+  const types = [];
+  for (const q of qualities) {
+    const norm = normalizeQuality(q);
+    if (!norm || _qualitys[norm]) continue;
+    const item = { type: norm, size: '' };
+    if (platform === 'kg' && meta.hashes?.[norm]) item.hash = meta.hashes[norm];
+    _qualitys[norm] = item;
+    types.push(item);
+  }
   return {
     name: String(meta.title || ''),
     title: String(meta.title || ''),
@@ -730,12 +971,12 @@ function buildMusicInfo(meta) {
     artist: singer,
     source: platform,
     platform,
-    songmid: nativeId,
-    songId: platform === 'tx' && meta.songId ? String(meta.songId) : nativeId,
+    songmid: platform === 'kg' ? kgHash : nativeId,
+    songId: (platform === 'tx' || platform === 'mg') && meta.songId ? String(meta.songId) : nativeId,
     songid: nativeId,
     musicId: nativeId,
     musicid: nativeId,
-    id: nativeId,
+    id: platform === 'kg' ? kgHash : nativeId,
     mid: nativeId,
     rid: nativeId,
     copyrightId: nativeId,
@@ -745,21 +986,40 @@ function buildMusicInfo(meta) {
     album: String(meta.album || ''),
     albumId: String(meta.albumId || ''),
     img: String(meta.coverUrl || ''),
-    ...(platform === 'kg' ? { hash: nativeId, ...(meta.audioId ? { audioId: String(meta.audioId) } : {}) } : {}),
+    types,
+    meta: {
+      songId: (platform === 'tx' || platform === 'mg') && meta.songId ? String(meta.songId) : nativeId,
+      albumName: String(meta.album || ''),
+      picUrl: String(meta.coverUrl || ''),
+      _qualitys,
+    },
+    ...(platform === 'kg' ? { hash: kgHash, ...(meta.audioId ? { audioId: String(meta.audioId) } : {}) } : {}),
     ...(platform === 'tx' ? { strMediaMid: String(meta.mediaMid || ''), albumMid: String(meta.albumMid || '') } : {}),
   };
 }
 
-function pickQuality(supported, preferred = '320k') {
-  if (!Array.isArray(supported) || !supported.length) return '128k';
-  const idx = LX_QUALITIES.indexOf(preferred);
-  for (let i = idx >= 0 ? idx : 1; i >= 0; i--) {
-    if (supported.includes(LX_QUALITIES[i])) return LX_QUALITIES[i];
+function buildQualityChain(scriptSupported, songQualities = [], preferred = '320k') {
+  const scriptList = [...new Set((Array.isArray(scriptSupported) ? scriptSupported : []).map(normalizeQuality).filter(Boolean))];
+  if (!scriptList.length) return ['128k'];
+  const songList = [...new Set((Array.isArray(songQualities) ? songQualities : []).map(normalizeQuality).filter(Boolean))];
+  const intersected = songList.length ? scriptList.filter((q) => songList.includes(q)) : [];
+  const pool = intersected.length ? intersected : scriptList;
+
+  const pref = normalizeQuality(preferred) || '320k';
+  const idx = LX_QUALITIES.indexOf(pref);
+  const startIdx = idx >= 0 ? idx : LX_QUALITIES.indexOf('320k');
+  const chain = [];
+  for (let i = startIdx; i >= 0; i--) {
+    if (pool.includes(LX_QUALITIES[i])) chain.push(LX_QUALITIES[i]);
   }
-  for (let i = (idx >= 0 ? idx : 1) + 1; i < LX_QUALITIES.length; i++) {
-    if (supported.includes(LX_QUALITIES[i])) return LX_QUALITIES[i];
+  for (let i = startIdx + 1; i < LX_QUALITIES.length; i++) {
+    if (pool.includes(LX_QUALITIES[i])) chain.push(LX_QUALITIES[i]);
   }
-  return supported[0];
+  return chain.length ? chain : [pool[0]];
+}
+
+function pickQuality(supported, preferred = '320k', songQualities = []) {
+  return buildQualityChain(supported, songQualities, preferred)[0];
 }
 
 const VERSION_WORDS = [
@@ -800,13 +1060,21 @@ function artistsOverlap(candArtist, targetArtist) {
   return tTokens.some((tok) => cTokens.some((ct) => ct === tok || ct.includes(tok) || tok.includes(ct)));
 }
 
+function stripSubtitle(str) {
+  return String(str || '')
+    .replace(/[\(（\[【《][^\)）\]】》]*[\)）\]】》]/g, '')
+    .trim();
+}
+
 function matchFallbackCandidate(candidates, target) {
   if (!Array.isArray(candidates) || !candidates.length) return null;
   const targetTitle = String(target?.title || '').trim();
   const fTargetTitle = normalizeMatchText(targetTitle);
   if (!fTargetTitle) return null;
+  const fTargetBase = normalizeMatchText(stripSubtitle(targetTitle));
   const targetArtist = String(target?.artist || '').trim();
   const fTargetArtist = normalizeMatchText(targetArtist);
+  const fTargetAlbum = normalizeMatchText(target?.album || '');
   const targetDur = Number(target?.duration) || 0;
 
   let best = null;
@@ -823,18 +1091,27 @@ function matchFallbackCandidate(candidates, target) {
 
     const candArtist = String(cand?.artist || '').trim();
     const fCandArtist = normalizeMatchText(candArtist);
+    const fCandBase = normalizeMatchText(stripSubtitle(candTitle));
+    const fCandAlbum = normalizeMatchText(cand?.album || '');
     const titleExact = fCandTitle === fTargetTitle;
-    const titleContains = !titleExact && (fCandTitle.includes(fTargetTitle) || fTargetTitle.includes(fCandTitle));
+    const baseExact = !titleExact && fTargetBase && fCandBase && fCandBase === fTargetBase;
+    const titleContains = !titleExact && !baseExact && (fCandTitle.includes(fTargetTitle) || fTargetTitle.includes(fCandTitle));
     const artistOk = artistsOverlap(candArtist, targetArtist);
+    const durBonus = (targetDur > 0 && candDur > 0) ? Math.max(0, 5 - Math.abs(candDur - targetDur)) : 0;
 
     let score = 0;
     if (titleExact && artistOk) {
-      score = 100;
-      if (targetDur > 0 && candDur > 0) score += Math.max(0, 5 - Math.abs(candDur - targetDur));
+      score = 100 + durBonus;
+    } else if (baseExact && artistOk) {
+      score = 90 + durBonus;
     } else if (titleContains && fTargetArtist && fCandArtist === fTargetArtist) {
       score = 70;
     } else if (titleExact && !fTargetArtist) {
       score = 60;
+    }
+
+    if (score > 0 && fTargetAlbum && fCandAlbum && (fCandAlbum === fTargetAlbum || fCandAlbum.includes(fTargetAlbum) || fTargetAlbum.includes(fCandAlbum))) {
+      score += 10;
     }
 
     if (score > bestScore) {
@@ -842,7 +1119,7 @@ function matchFallbackCandidate(candidates, target) {
       best = cand;
     }
   }
-  return best;
+  return best ? { ...best, _matchScore: bestScore } : null;
 }
 
 async function validateAudioUrl(rawRes) {
@@ -1014,32 +1291,146 @@ function withTimeout(promise, ms, msg = '操作超时') {
 
 async function checkAudioReachable(audioUrl, timeoutMs = 6000) {
   await assertSafePublicUrl(audioUrl);
+  const headers = { 'User-Agent': BROWSER_UA };
+  const ref = refererForUrl(audioUrl);
+  if (ref) headers.Referer = ref;
   try {
-    const res = await safeFetchRaw(audioUrl, {
-      method: 'HEAD',
-      headers: { 'User-Agent': BROWSER_UA },
-      timeoutMs,
-    });
+    const res = await safeFetchRaw(audioUrl, { method: 'HEAD', headers, timeoutMs });
     if (res.statusCode >= 200 && res.statusCode < 400) return res.statusCode;
   } catch {}
   const res = await safeFetchRaw(audioUrl, {
     method: 'GET',
-    headers: { 'User-Agent': BROWSER_UA, Range: 'bytes=0-1' },
+    headers: { ...headers, Range: 'bytes=0-1' },
     timeoutMs,
   });
   return res.statusCode;
 }
 
+async function verifyAudioUrlPlayable(audioUrl, timeoutMs = 5000) {
+  const headers = { 'User-Agent': BROWSER_UA, Range: 'bytes=0-15' };
+  const ref = refererForUrl(audioUrl);
+  if (ref) headers.Referer = ref;
+  const res = await safeFetchRaw(audioUrl, { method: 'GET', headers, timeoutMs });
+  if (res.statusCode < 200 || res.statusCode >= 300) {
+    throw new Error(`上游音频链接不可用 (HTTP ${res.statusCode})`);
+  }
+  const ct = String(res.headers['content-type'] || '').toLowerCase();
+  if (/^(text\/|application\/(?:json|xml|xhtml|javascript))/.test(ct)) {
+    throw new Error(`上游返回非音频内容 (${ct.split(';')[0]})`);
+  }
+  const head = res.raw.slice(0, 16).toString('utf8').trimStart();
+  if (head.startsWith('<') || head.startsWith('{')) {
+    throw new Error('上游返回网页或 JSON 错误页而非音频');
+  }
+  return true;
+}
+
 // ============================================================================
 // Manager Factory
 // ============================================================================
-function createLxManager({ sessionsDir, readJsonFile, writeJsonFile, makeTrackId }) {
+function createLxManager({ sessionsDir, readJsonFile, writeJsonFile, makeTrackId, verifyUrl = verifyAudioUrlPlayable }) {
   const storeFile = path.join(sessionsDir, 'lx-scripts.json');
+  const otherSourceFile = path.join(sessionsDir, 'lx-other-source-cache.json');
+  const OTHER_SOURCE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+  const OTHER_SOURCE_MAX = 500;
   let store = readJsonFile(storeFile, { activeId: '', scripts: [] });
   if (!Array.isArray(store.scripts)) store.scripts = [];
+  let otherSourceCache = readJsonFile(otherSourceFile, {});
+  if (!otherSourceCache || typeof otherSourceCache !== 'object' || Array.isArray(otherSourceCache)) {
+    otherSourceCache = {};
+  }
   let runtime = null;
   let runtimeScriptId = '';
+  const backupRuntimes = new Map();
+  const inFlightAudio = new Map();
   const probeTrackCache = new Map();
+  const platformHealth = new Map();
+
+  function persistOtherSourceCache() {
+    const entries = Object.entries(otherSourceCache);
+    if (entries.length > OTHER_SOURCE_MAX) {
+      entries.sort((a, b) => (Number(a[1]?.savedAt) || 0) - (Number(b[1]?.savedAt) || 0));
+      for (const [k] of entries.slice(0, entries.length - OTHER_SOURCE_MAX)) {
+        delete otherSourceCache[k];
+      }
+    }
+    writeJsonFile(otherSourceFile, otherSourceCache);
+  }
+
+  function getCachedOtherSource(platform, nativeId) {
+    if (!platform || !nativeId) return null;
+    const key = `${platform}|${nativeId}`;
+    const item = otherSourceCache[key];
+    if (!item) return null;
+    if (Date.now() - (Number(item.savedAt) || 0) > OTHER_SOURCE_TTL_MS) {
+      delete otherSourceCache[key];
+      return null;
+    }
+    return item;
+  }
+
+  function setCachedOtherSource(excludePlatform, nativeId, entry) {
+    if (!excludePlatform || !nativeId || !entry) return;
+    otherSourceCache[`${excludePlatform}|${nativeId}`] = {
+      platform: entry.platform,
+      meta: entry.meta,
+      score: entry.score || 0,
+      savedAt: Date.now(),
+    };
+    persistOtherSourceCache();
+  }
+
+  function deleteCachedOtherSource(excludePlatform, nativeId) {
+    const key = `${excludePlatform}|${nativeId}`;
+    if (otherSourceCache[key]) {
+      delete otherSourceCache[key];
+      persistOtherSourceCache();
+    }
+  }
+
+  function clearScriptHealth(scriptId) {
+    const prefix = `${scriptId}|`;
+    for (const k of platformHealth.keys()) {
+      if (k.startsWith(prefix)) platformHealth.delete(k);
+    }
+  }
+
+  function isPlatformInCooldown(scriptId, platform) {
+    const entry = platformHealth.get(`${scriptId}|${platform}`);
+    return Boolean(entry && entry.cooldownUntil > Date.now());
+  }
+
+  function recordPlatformSuccess(scriptId, platform) {
+    platformHealth.delete(`${scriptId}|${platform}`);
+  }
+
+  function recordPlatformFailure(scriptId, platform) {
+    const key = `${scriptId}|${platform}`;
+    const now = Date.now();
+    const prev = platformHealth.get(key);
+    if (!prev || now - prev.firstFailAt > 5 * 60_000) {
+      platformHealth.set(key, { failures: 1, firstFailAt: now, cooldownUntil: 0 });
+      return;
+    }
+    const failures = prev.failures + 1;
+    const cooldownUntil = failures >= 3 ? now + 2 * 60_000 : prev.cooldownUntil;
+    platformHealth.set(key, { failures, firstFailAt: prev.firstFailAt, cooldownUntil });
+  }
+
+  function disposeBackupRuntime(id) {
+    const rt = backupRuntimes.get(id);
+    if (rt) {
+      rt.dispose?.();
+      backupRuntimes.delete(id);
+    }
+  }
+
+  async function ensureBackupRuntime(script) {
+    if (backupRuntimes.has(script.id)) return backupRuntimes.get(script.id);
+    const loaded = await loadScriptIntoSandbox(script);
+    backupRuntimes.set(script.id, loaded);
+    return loaded;
+  }
 
   function persist() {
     writeJsonFile(storeFile, store);
@@ -1063,6 +1454,7 @@ function createLxManager({ sessionsDir, readJsonFile, writeJsonFile, makeTrackId
       activeId: active ? active.id : '',
       activeScript: active ? publicScript(active) : null,
       scripts: store.scripts.map(publicScript),
+      updateAlert: (runtime && runtimeScriptId === store.activeId) ? (runtime.getUpdateAlert?.() || null) : null,
     };
   }
 
@@ -1102,6 +1494,8 @@ function createLxManager({ sessionsDir, readJsonFile, writeJsonFile, makeTrackId
       store.scripts.push(tempRecord);
     }
     store.activeId = tempRecord.id;
+    clearScriptHealth(tempRecord.id);
+    disposeBackupRuntime(tempRecord.id);
     runtime?.dispose?.();
     runtime = loaded;
     runtimeScriptId = tempRecord.id;
@@ -1302,6 +1696,8 @@ function createLxManager({ sessionsDir, readJsonFile, writeJsonFile, makeTrackId
       if (!found) throw new Error('脚本不存在');
       const loaded = await loadScriptIntoSandbox(found);
       store.activeId = found.id;
+      clearScriptHealth(found.id);
+      disposeBackupRuntime(found.id);
       runtime?.dispose?.();
       runtime = loaded;
       runtimeScriptId = found.id;
@@ -1311,6 +1707,8 @@ function createLxManager({ sessionsDir, readJsonFile, writeJsonFile, makeTrackId
     if (subpath === '/scripts/remove' && method === 'POST') {
       const id = String(body.id || '');
       store.scripts = store.scripts.filter((s) => s.id !== id);
+      clearScriptHealth(id);
+      disposeBackupRuntime(id);
       if (store.activeId === id) {
         store.activeId = store.scripts[0]?.id || '';
         runtime?.dispose?.();
@@ -1327,15 +1725,54 @@ function createLxManager({ sessionsDir, readJsonFile, writeJsonFile, makeTrackId
       const tracks = await searchLxSongs(platform, q, limit, makeTrackId);
       return { tracks };
     }
+    async function resolveOnPlatform(rt, sourceDecl, platform, meta, preferred, callTimeoutMs = 20000) {
+      const chain = buildQualityChain(sourceDecl.qualitys, meta?.qualities, preferred);
+      let lastErr = new Error('未获取到可播放链接');
+      for (const quality of chain) {
+        const reqType = sourceDecl.rawQualityMap?.[quality] || quality;
+        const musicInfo = buildMusicInfo({ ...meta, platform }, quality);
+        try {
+          const rawRes = await rt.call(
+            { source: platform, action: 'musicUrl', info: { type: reqType, musicInfo } },
+            callTimeoutMs,
+          );
+          const url = await validateAudioUrl(rawRes);
+          await verifyUrl(url);
+          return { url, quality };
+        } catch (err) {
+          lastErr = err instanceof Error ? err : new Error(String(err));
+        }
+      }
+      throw lastErr;
+    }
+
     async function resolveFallbackAudio(rt, script, params) {
       const title = String(params?.title || params?.name || '').trim();
       const artist = String(params?.artist || params?.singer || '').trim();
+      const album = String(params?.album || params?.albumName || '').trim();
       const duration = Number(params?.duration) || 0;
       const excludePlatform = String(params?.excludePlatform || '').toLowerCase();
-      const preferred = typeof params?.quality === 'string' && LX_QUALITIES.includes(params.quality)
-        ? params.quality
-        : '320k';
+      const nativeId = String(params?.nativeId || params?.songmid || '').trim();
+      const preferred = normalizeQuality(params?.quality) || '320k';
       if (!title) throw new Error('缺少曲目名称，无法跨源换源');
+
+      const cached = getCachedOtherSource(excludePlatform, nativeId);
+      if (cached && script.sources?.[cached.platform]) {
+        try {
+          const resolved = await resolveOnPlatform(
+            rt,
+            script.sources[cached.platform],
+            cached.platform,
+            cached.meta,
+            preferred,
+            15000,
+          );
+          recordPlatformSuccess(script.id, cached.platform);
+          return { ...resolved, platform: cached.platform, fallback: true, otherSourceCached: true };
+        } catch {
+          deleteCachedOtherSource(excludePlatform, nativeId);
+        }
+      }
 
       const platforms = SUPPORTED_PLATFORMS.filter(
         (p) => p !== excludePlatform && script.sources?.[p],
@@ -1351,31 +1788,39 @@ function createLxManager({ sessionsDir, readJsonFile, writeJsonFile, makeTrackId
               6000,
               '搜索超时',
             );
-            const matched = matchFallbackCandidate(list, { title, artist, duration });
-            return matched ? { plat, matched } : null;
+            const matched = matchFallbackCandidate(list, { title, artist, album, duration });
+            return matched ? { plat, matched, score: matched._matchScore || 0 } : null;
           } catch {
             return null;
           }
         }),
       );
 
+      const ranked = searchResults
+        .filter(Boolean)
+        .sort((a, b) => (b.score || 0) - (a.score || 0));
+
       let lastErr = new Error('跨源换源未找到可播放曲目');
-      for (const entry of searchResults) {
-        if (!entry) continue;
-        const { plat, matched } = entry;
+      for (const entry of ranked) {
+        const { plat, matched, score } = entry;
         const sourceDecl = script.sources?.[plat];
         if (!sourceDecl) continue;
-        const quality = pickQuality(sourceDecl.qualitys, preferred);
-        const musicInfo = buildMusicInfo({ ...(matched.meta || matched), platform: plat });
         try {
-          const rawRes = await rt.call(
-            { source: plat, action: 'musicUrl', info: { type: quality, musicInfo } },
-            10000,
+          const meta = matched.meta || matched;
+          const resolved = await resolveOnPlatform(
+            rt,
+            sourceDecl,
+            plat,
+            meta,
+            preferred,
+            15000,
           );
-          const url = await validateAudioUrl(rawRes);
-          return { url, quality, platform: plat, fallback: true };
+          recordPlatformSuccess(script.id, plat);
+          setCachedOtherSource(excludePlatform, nativeId, { platform: plat, meta, score });
+          return { ...resolved, platform: plat, fallback: true };
         } catch (err) {
-          lastErr = err;
+          recordPlatformFailure(script.id, plat);
+          lastErr = err instanceof Error ? err : new Error(String(err));
         }
       }
       throw lastErr;
@@ -1384,43 +1829,132 @@ function createLxManager({ sessionsDir, readJsonFile, writeJsonFile, makeTrackId
     if (subpath === '/audio' && method === 'POST') {
       const { runtime: rt, script } = await ensureRuntime();
       const platform = String(body.platform || '').toLowerCase();
-      const sourceDecl = script.sources?.[platform];
-      const preferred = typeof body.quality === 'string' && LX_QUALITIES.includes(body.quality) ? body.quality : '320k';
+      const preferred = normalizeQuality(body.quality) || '320k';
+      const dedupKey = `${script.id}|${platform}|${String(body.nativeId || body.songmid || body.title || '')}|${preferred}`;
+      if (inFlightAudio.has(dedupKey)) return inFlightAudio.get(dedupKey);
 
-      let primaryErr = null;
-      if (sourceDecl) {
-        const quality = pickQuality(sourceDecl.qualitys, preferred);
-        const musicInfo = buildMusicInfo(body);
-        try {
-          const rawRes = await rt.call(
-            { source: platform, action: 'musicUrl', info: { type: quality, musicInfo } },
-            10000,
-          );
-          const url = await validateAudioUrl(rawRes);
-          return { url, quality };
-        } catch (err) {
-          primaryErr = err;
+      const tryPrimary = async () => {
+        const sourceDecl = script.sources?.[platform];
+        if (!sourceDecl) {
+          throw new Error(`当前脚本「${script.name}」不支持平台: ${platform}`);
         }
-      } else {
-        primaryErr = new Error(`当前脚本「${script.name}」不支持平台: ${platform}`);
-      }
+        try {
+          const res = await resolveOnPlatform(rt, sourceDecl, platform, body, preferred, 20000);
+          recordPlatformSuccess(script.id, platform);
+          return { ...res, platform };
+        } catch (err) {
+          recordPlatformFailure(script.id, platform);
+          throw err instanceof Error ? err : new Error(String(err));
+        }
+      };
 
-      if (body.title || body.name) {
+      const tryFallback = async () => {
+        if (!body.title && !body.name) return null;
         try {
           return await resolveFallbackAudio(rt, script, {
             title: body.title || body.name,
             artist: body.artist || body.singer || '',
+            album: body.album || body.albumName || '',
             duration: body.duration || 0,
             excludePlatform: platform,
+            nativeId: body.nativeId || body.songmid || '',
             quality: preferred,
           });
-        } catch {}
+        } catch {
+          return null;
+        }
+      };
+
+      const tryBackups = async () => {
+        for (const backup of store.scripts) {
+          if (backup.id === script.id) continue;
+          const backupDecl = backup.sources?.[platform];
+          if (!backupDecl) continue;
+          try {
+            const backupRt = await ensureBackupRuntime(backup);
+            const res = await resolveOnPlatform(backupRt, backupDecl, platform, body, preferred, 15000);
+            return { ...res, platform, backupScript: backup.name };
+          } catch {}
+        }
+        return null;
+      };
+
+      const task = (async () => {
+        const cooledDown = Boolean(script.sources?.[platform]) && isPlatformInCooldown(script.id, platform);
+        let primaryErr = null;
+
+        if (!cooledDown) {
+          try {
+            return await tryPrimary();
+          } catch (err) {
+            primaryErr = err;
+          }
+        }
+
+        const fb = await tryFallback();
+        if (fb) return fb;
+
+        const backupRes = await tryBackups();
+        if (backupRes) return backupRes;
+
+        if (cooledDown) {
+          try {
+            return await tryPrimary();
+          } catch (err) {
+            primaryErr = err;
+          }
+        }
+
+        throw primaryErr || new Error('未获取到可播放链接');
+      })();
+
+      inFlightAudio.set(dedupKey, task);
+      try {
+        return await task;
+      } finally {
+        if (inFlightAudio.get(dedupKey) === task) inFlightAudio.delete(dedupKey);
       }
-      throw primaryErr;
     }
     if (subpath === '/fallback-audio' && method === 'POST') {
       const { runtime: rt, script } = await ensureRuntime();
       return resolveFallbackAudio(rt, script, body);
+    }
+    if (subpath === '/lyric' && method === 'POST') {
+      const { runtime: rt, script } = await ensureRuntime();
+      const platform = String(body.platform || '').toLowerCase();
+      const sourceDecl = script.sources?.[platform];
+      if (!sourceDecl || !Array.isArray(sourceDecl.actions) || !sourceDecl.actions.includes('lyric')) {
+        return { lyrics: '', tlyric: '', rlyric: '', lxlyric: '' };
+      }
+      const musicInfo = buildMusicInfo(body);
+      try {
+        const raw = await rt.call({ source: platform, action: 'lyric', info: { musicInfo } }, 8000);
+        if (typeof raw === 'string') return { lyrics: raw, tlyric: '', rlyric: '', lxlyric: '' };
+        return {
+          lyrics: String(raw?.lyric || raw?.lyrics || ''),
+          tlyric: String(raw?.tlyric || ''),
+          rlyric: String(raw?.rlyric || ''),
+          lxlyric: String(raw?.lxlyric || ''),
+        };
+      } catch {
+        return { lyrics: '', tlyric: '', rlyric: '', lxlyric: '' };
+      }
+    }
+    if (subpath === '/pic' && method === 'POST') {
+      const { runtime: rt, script } = await ensureRuntime();
+      const platform = String(body.platform || '').toLowerCase();
+      const sourceDecl = script.sources?.[platform];
+      if (!sourceDecl || !Array.isArray(sourceDecl.actions) || !sourceDecl.actions.includes('pic')) {
+        return { url: '' };
+      }
+      const musicInfo = buildMusicInfo(body);
+      try {
+        const raw = await rt.call({ source: platform, action: 'pic', info: { musicInfo } }, 8000);
+        const url = await validateAudioUrl(raw);
+        return { url };
+      } catch {
+        return { url: '' };
+      }
     }
     if (subpath === '/lyrics' && method === 'GET') {
       return { lyrics: '' };
@@ -1428,7 +1962,15 @@ function createLxManager({ sessionsDir, readJsonFile, writeJsonFile, makeTrackId
     throw new Error('Unknown LX Music route');
   }
 
-  return { handleLx, assertSafePublicUrl };
+  function dispose() {
+    runtime?.dispose?.();
+    runtime = null;
+    runtimeScriptId = '';
+    for (const rt of backupRuntimes.values()) rt?.dispose?.();
+    backupRuntimes.clear();
+  }
+
+  return { handleLx, assertSafePublicUrl, dispose };
 }
 
 module.exports = {
@@ -1436,4 +1978,10 @@ module.exports = {
   assertSafePublicUrl,
   matchFallbackCandidate,
   validateAudioUrl,
+  normalizeQuality,
+  buildQualityChain,
+  buildMusicInfo,
+  loadScriptIntoSandbox,
+  decompressBody,
+  encodeFormData,
 };

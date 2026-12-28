@@ -127,13 +127,43 @@ export function pickLineOrientation(lineIdx, text, width, height) {
   return "horizontal";
 }
 
-export function computeLumiereCharProgress(elapsed, duration, charIndex, totalChars) {
+const INLINE_WORD_TIME_RE = /<\d{1,2}:\d{2}(?:[.:]\d{1,3})?>/g;
+
+function lineTextOf(item) {
+  return String(item?.fullText ?? item?.text ?? "").replace(INLINE_WORD_TIME_RE, "").trim();
+}
+
+function buildCharTimings(words, lineStart) {
+  if (!Array.isArray(words) || !words.length || !Number.isFinite(lineStart)) return null;
+  const out = [];
+  for (const w of words) {
+    const wt = String(w?.text || "").replace(/\s+/g, "");
+    if (!wt) continue;
+    const s = Number.isFinite(w.startTime) ? Math.max(0, w.startTime - lineStart) : 0;
+    const e = Number.isFinite(w.endTime) ? Math.max(s + 0.08, w.endTime - lineStart) : s + 0.28;
+    const chars = splitGraphemes(wt);
+    const step = (e - s) / Math.max(1, chars.length);
+    for (let i = 0; i < chars.length; i += 1) {
+      out.push({ start: s + i * step, end: s + (i + 1) * step });
+    }
+  }
+  return out.length ? out : null;
+}
+
+export function computeLumiereCharProgress(elapsed, duration, charIndex, totalChars, wordTiming = null) {
   const n = Math.max(1, totalChars);
-  const dur = Math.max(0.9, Number.isFinite(duration) ? duration : 3.6);
-  const sweepDur = Math.max(0.65, dur * 0.84);
-  const step = sweepDur / n;
-  const start = charIndex * step;
-  const span = Math.max(0.24, step * 1.75);
+  let start;
+  let span;
+  if (wordTiming && Number.isFinite(wordTiming.start)) {
+    start = wordTiming.start;
+    span = Math.max(0.16, wordTiming.end - wordTiming.start);
+  } else {
+    const dur = Math.max(0.9, Number.isFinite(duration) ? duration : 3.6);
+    const sweepDur = Math.max(0.65, dur * 0.84);
+    const step = sweepDur / n;
+    start = charIndex * step;
+    span = Math.max(0.24, step * 1.75);
+  }
   const lit = smoothstep((elapsed - start) / span);
   const sinceStart = elapsed - start;
   const pulse =
@@ -147,8 +177,16 @@ export function computeLumiereCharProgress(elapsed, duration, charIndex, totalCh
 }
 
 function lineTimeOf(item) {
-  const v = item?.t ?? item?.time;
+  const v = item?.startTime ?? item?.t ?? item?.time;
   return Number.isFinite(v) ? v : NaN;
+}
+
+function lineEndOf(item, nextItem) {
+  if (Number.isFinite(item?.endTime)) return item.endTime;
+  const s = lineTimeOf(item);
+  const ns = nextItem ? lineTimeOf(nextItem) : NaN;
+  if (Number.isFinite(ns) && Number.isFinite(s)) return Math.max(s + 0.4, ns);
+  return Number.isFinite(s) ? s + 4.2 : NaN;
 }
 
 export function findActiveLineIndex(lyrics, currentTime) {
@@ -177,10 +215,27 @@ function findTranslation(tlyrics, lineTime) {
     const diff = Math.abs(lineTimeOf(tlyrics[i]) - lineTime);
     if (diff < bestDiff) {
       bestDiff = diff;
-      best = tlyrics[i].text || "";
+      best = lineTextOf(tlyrics[i]);
     }
   }
   return best;
+}
+
+function resolveSubtitleLines(item, snap) {
+  if (!item || snap.showTranslation === false) return [];
+  const mode = snap.subtitleContentMode || "translation";
+  if (mode === "none") return [];
+  const lt = lineTimeOf(item);
+  const trans = String(item.translation || "").trim() || findTranslation(snap.tlyrics, lt);
+  const roman = String(item.romanization || "").trim() || findTranslation(snap.rlyrics, lt);
+  if (mode === "romanization") return roman ? [roman] : [];
+  if (mode === "both") {
+    const out = [];
+    if (roman) out.push(roman);
+    if (trans) out.push(trans);
+    return out;
+  }
+  return trans ? [trans] : [];
 }
 
 export function detectDaylightMode(doc) {
@@ -709,6 +764,8 @@ export function createPeachBlossomVisualizer(getSnapshot) {
     isPast,
     elapsed,
     duration,
+    words,
+    lineStart,
     beams,
     dayMix,
   }) {
@@ -719,6 +776,7 @@ export function createPeachBlossomVisualizer(getSnapshot) {
 
     const allChars = subLines.map((l) => splitGraphemes(l));
     const totalChars = allChars.reduce((acc, arr) => acc + arr.length, 0);
+    const charTimings = isActive ? buildCharTimings(words, lineStart) : null;
     const letterSpacing = fontSize * (isVert ? 0.16 : 0.12);
     const lineHeight = fontSize * 1.46;
 
@@ -734,6 +792,7 @@ export function createPeachBlossomVisualizer(getSnapshot) {
     let spotY = 0;
     let spotWeight = 0;
     let globalIdx = 0;
+    let nonWsIdx = 0;
 
     const haloSprite = sprites ? (dayMix > 0.5 ? sprites.dayHalo : sprites.nightHalo) : null;
     const starSprite = sprites ? (dayMix > 0.5 ? sprites.dayStar : sprites.nightStar) : null;
@@ -755,8 +814,14 @@ export function createPeachBlossomVisualizer(getSnapshot) {
         const baseGy = isVert ? cursor + fontSize * 0.5 : rowY;
         cursor += (isVert ? fontSize : cw) + letterSpacing;
 
+        const isWs = !ch.trim();
+        const wordTiming = charTimings
+          ? charTimings[Math.min(charTimings.length - 1, nonWsIdx)]
+          : null;
+        if (!isWs) nonWsIdx++;
+
         const prog = isActive
-          ? computeLumiereCharProgress(elapsed, duration, globalIdx, totalChars)
+          ? computeLumiereCharProgress(elapsed, duration, globalIdx, totalChars, wordTiming)
           : { lit: isPast ? 0.85 : 0.1, pulse: 0, gather: 1 };
         const charSeed = lineIdx * 37 + globalIdx * 13;
         globalIdx++;
@@ -868,8 +933,9 @@ export function createPeachBlossomVisualizer(getSnapshot) {
 
   function drawLyrics(snap, dt, t, beams, dayMix) {
     const lyrics = Array.isArray(snap.lyrics) ? snap.lyrics : [];
-    const tlyrics = Array.isArray(snap.tlyrics) ? snap.tlyrics : [];
-    const activeIdx = findActiveLineIndex(lyrics, snap.currentTime);
+    const activeIdx = Number.isInteger(snap.currentLineIndex) && snap.currentLineIndex < lyrics.length
+      ? snap.currentLineIndex
+      : findActiveLineIndex(lyrics, snap.currentTime);
 
     if (snap.trackId !== prevTrackId) {
       prevTrackId = snap.trackId;
@@ -878,7 +944,7 @@ export function createPeachBlossomVisualizer(getSnapshot) {
       lineTransitionAge = 99;
       lineFlash = 0;
     } else if (activeIdx !== prevLineIdx) {
-      if (prevLineIdx >= 0 && lyrics[prevLineIdx]?.text) {
+      if (prevLineIdx >= 0 && lineTextOf(lyrics[prevLineIdx])) {
         const oldOff = (seededNoise(prevLineIdx + 1) - 0.5) * width * 0.10;
         spawnLyricBurst(width * 0.5 + oldOff, height * 0.47, 6);
         lineFlash = 0.9;
@@ -903,7 +969,7 @@ export function createPeachBlossomVisualizer(getSnapshot) {
     const centerX = width * 0.5;
     const centerY = height * 0.47;
 
-    if (activeIdx < 0 || !lyrics[activeIdx]?.text) {
+    if (!lyrics.length || activeIdx < 0) {
       const title = snap.title || "YoYO Music";
       const artist = snap.artist || "";
       drawLumiereLine({
@@ -920,6 +986,8 @@ export function createPeachBlossomVisualizer(getSnapshot) {
         isPast: false,
         elapsed: 99,
         duration: 2,
+        words: null,
+        lineStart: NaN,
         beams,
         dayMix,
       });
@@ -941,22 +1009,24 @@ export function createPeachBlossomVisualizer(getSnapshot) {
     const curLine = lyrics[activeIdx];
     const nextLine = lyrics[activeIdx + 1];
     const curStart = lineTimeOf(curLine);
-    const nextStart = nextLine ? lineTimeOf(nextLine) : NaN;
+    const curEnd = lineEndOf(curLine, nextLine);
     const lineDur =
-      Number.isFinite(nextStart) && Number.isFinite(curStart) ? Math.max(1.0, nextStart - curStart) : 4.2;
+      Number.isFinite(curEnd) && Number.isFinite(curStart) ? Math.max(0.6, curEnd - curStart) : 4.2;
     const elapsed = Number.isFinite(curStart) ? Math.max(0, snap.currentTime - curStart) : 0;
 
-    const activeOrient = pickLineOrientation(activeIdx, curLine.text, width, height);
+    const curText = lineTextOf(curLine);
+    const activeOrient = curText ? pickLineOrientation(activeIdx, curText, width, height) : "horizontal";
 
     for (let idx = startIdx; idx <= endIdx; idx++) {
       const item = lyrics[idx];
-      if (!item?.text) continue;
+      const itemText = lineTextOf(item);
+      if (!itemText) continue;
       const rel = idx - smoothActiveIdx;
       const dist = Math.abs(rel);
       const isActive = idx === activeIdx;
       const isPast = idx < activeIdx;
 
-      const orient = isActive ? activeOrient : pickLineOrientation(idx, item.text, width, height);
+      const orient = isActive ? activeOrient : pickLineOrientation(idx, itemText, width, height);
       const lineJitter = (seededNoise(idx + 3.7) - 0.5) * width * 0.14;
       const driftX = Math.sin(t * 0.46 + idx * 1.7) * 10;
       const driftY = Math.cos(t * 0.37 + idx * 1.3) * 6;
@@ -992,7 +1062,7 @@ export function createPeachBlossomVisualizer(getSnapshot) {
       const rot = isActive ? 0 : (seededNoise(idx + 9.1) - 0.5) * 0.028;
 
       drawLumiereLine({
-        text: item.text,
+        text: itemText,
         lineIdx: idx,
         orientation: orient,
         centerX: x,
@@ -1005,21 +1075,26 @@ export function createPeachBlossomVisualizer(getSnapshot) {
         isPast,
         elapsed,
         duration: lineDur,
+        words: isActive && snap.isWordByWord ? item.words : null,
+        lineStart: curStart,
         beams,
         dayMix,
       });
 
       if (isActive) {
-        const trans = findTranslation(tlyrics, lineTimeOf(item));
-        if (trans) {
+        const subLines = resolveSubtitleLines(item, snap);
+        if (subLines.length) {
           const transAlpha = alpha * smoothstep(elapsed / 0.45) * 0.74;
+          const subFont = Math.round(baseFont * 0.34);
           ctx.save();
-          ctx.font = `400 ${Math.round(baseFont * 0.34)}px ${SERIF_FONT_STACK}`;
+          ctx.font = `400 ${subFont}px ${SERIF_FONT_STACK}`;
           ctx.textAlign = "center";
           ctx.textBaseline = "middle";
           ctx.fillStyle = mixRgb([214, 228, 242], [72, 88, 96], dayMix, transAlpha);
-          const ty = activeOrient === "vertical" ? height * 0.80 : y + baseFont * 1.18;
-          ctx.fillText(trans, activeOrient === "vertical" ? centerX : x, ty);
+          const baseTy = activeOrient === "vertical" ? height * 0.80 : y + baseFont * 1.18;
+          for (let si = 0; si < subLines.length; si++) {
+            ctx.fillText(subLines[si], activeOrient === "vertical" ? centerX : x, baseTy + si * subFont * 1.45);
+          }
           ctx.restore();
         }
       }
@@ -1034,14 +1109,18 @@ export function createPeachBlossomVisualizer(getSnapshot) {
     lastTs = ts;
     elapsedClock += dt;
 
-    daylightProbeTimer += dt;
-    if (daylightProbeTimer >= 0.2) {
-      daylightProbeTimer = 0;
-      targetDaylight = detectDaylightMode(doc) ? 1 : 0;
+    const snap = getSnapshot ? getSnapshot() : {};
+
+    if (typeof snap.isDaylight === "boolean") {
+      targetDaylight = snap.isDaylight ? 1 : 0;
+    } else {
+      daylightProbeTimer += dt;
+      if (daylightProbeTimer >= 0.2) {
+        daylightProbeTimer = 0;
+        targetDaylight = detectDaylightMode(doc) ? 1 : 0;
+      }
     }
     daylightMix = lerp(daylightMix, targetDaylight, clamp(dt * 3.0, 0, 1));
-
-    const snap = getSnapshot ? getSnapshot() : {};
     const animDt = snap.paused ? dt * 0.25 : dt;
     const cam = computeCamera(elapsedClock, snap.energy);
     const beams = computeBeams(elapsedClock, daylightMix, snap.energy);

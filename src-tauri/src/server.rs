@@ -32,6 +32,8 @@ fn referer_for_url(url: &str) -> Option<&'static str> {
         Some("https://www.kugou.com/")
     } else if url.contains("kuwo.cn") {
         Some("https://www.kuwo.cn/")
+    } else if url.contains("migu.cn") || url.contains("migu.com") {
+        Some("https://music.migu.cn/")
     } else {
         None
     }
@@ -49,6 +51,17 @@ use crate::sidecar::{path_eq, start_sidecar, strip_verbatim_prefix, SidecarHandl
 use crate::updater::UpdateManager;
 use crate::{ai_theme, lyric_proxy};
 
+#[derive(Clone, Debug)]
+pub struct CachedAudioInfo {
+    pub url: String,
+    pub is_preview: bool,
+    pub quality: String,
+    pub platform: String,
+    pub fallback: bool,
+    pub backup_script: String,
+    pub cached_at: Instant,
+}
+
 #[derive(Clone)]
 pub struct ServerState {
     pub frontend_dir: PathBuf,
@@ -56,7 +69,8 @@ pub struct ServerState {
     pub sidecar_dir: PathBuf,
     pub store: Arc<Mutex<LibraryStore>>,
     pub online_tracks: Arc<Mutex<HashMap<String, TrackRecord>>>,
-    pub online_audio_cache: Arc<Mutex<HashMap<String, (String, bool, Instant)>>>,
+    pub online_audio_cache: Arc<Mutex<HashMap<String, CachedAudioInfo>>>,
+    pub last_audio_error: Arc<Mutex<HashMap<String, (String, Instant)>>>,
     pub cover_miss_cache: Arc<Mutex<HashMap<String, Instant>>>,
     pub cover_search_sem: Arc<Semaphore>,
     pub sidecar: Arc<Mutex<Option<SidecarHandle>>>,
@@ -85,6 +99,7 @@ pub async fn start_server(
         store,
         online_tracks: Arc::new(Mutex::new(HashMap::new())),
         online_audio_cache: Arc::new(Mutex::new(HashMap::new())),
+        last_audio_error: Arc::new(Mutex::new(HashMap::new())),
         cover_miss_cache: Arc::new(Mutex::new(HashMap::new())),
         cover_search_sem: Arc::new(Semaphore::new(3)),
         sidecar,
@@ -143,6 +158,9 @@ pub async fn start_server(
         .route("/api/library/navidrome/search", post(search_navidrome))
         .route("/api/library/tracks/:id/like", post(toggle_like))
         .route("/api/library/tracks/:id/audio", get(stream_track_audio))
+        .route("/api/library/tracks/:id/audio-info", get(get_track_audio_info))
+        .route("/api/library/tracks/:id/audio-error", get(get_track_audio_error))
+        .route("/api/library/tracks/:id/prefetch", post(prefetch_track_audio))
         .route("/api/library/tracks/:id/download", post(download_track_audio))
         .route("/api/library/tracks/:id/cover", get(get_track_cover))
         .route(
@@ -1181,11 +1199,124 @@ fn online_source_to_lx_platform(source: &str) -> Option<&'static str> {
     }
 }
 
+fn extract_lx_direct_target(track: &TrackRecord) -> Option<(&'static str, String, String)> {
+    let meta_str = |key: &str| -> String {
+        track
+            .meta
+            .as_ref()
+            .and_then(|m| m.get(key))
+            .and_then(|v| {
+                v.as_str()
+                    .map(|s| s.to_string())
+                    .or_else(|| v.as_i64().map(|n| n.to_string()))
+            })
+            .unwrap_or_default()
+            .trim()
+            .to_string()
+    };
+    match track.source.as_str() {
+        "qq" => {
+            let native_id = {
+                let s = meta_str("songmid");
+                if !s.is_empty() {
+                    s
+                } else {
+                    track.id.strip_prefix("qq:").unwrap_or("").trim().to_string()
+                }
+            };
+            if native_id.is_empty() {
+                None
+            } else {
+                Some(("tx", native_id, meta_str("songid")))
+            }
+        }
+        "netease" => {
+            let native_id = {
+                let s = meta_str("id");
+                if !s.is_empty() {
+                    s
+                } else {
+                    let sid = meta_str("songid");
+                    if !sid.is_empty() {
+                        sid
+                    } else {
+                        track
+                            .id
+                            .strip_prefix("netease:")
+                            .unwrap_or("")
+                            .trim()
+                            .to_string()
+                    }
+                }
+            };
+            if !native_id.is_empty() && native_id.chars().all(|c| c.is_ascii_digit()) {
+                Some(("wy", native_id, String::new()))
+            } else {
+                None
+            }
+        }
+        "kugou" => {
+            let native_id = {
+                let s = meta_str("hash");
+                if !s.is_empty() {
+                    s
+                } else {
+                    track
+                        .id
+                        .strip_prefix("kugou:")
+                        .unwrap_or("")
+                        .trim()
+                        .to_string()
+                }
+            }
+            .to_ascii_lowercase();
+            if native_id.len() == 32 && native_id.chars().all(|c| c.is_ascii_hexdigit()) {
+                Some(("kg", native_id, String::new()))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
 async fn try_lx_fallback_audio(
     state: &ServerState,
     track: &TrackRecord,
     quality: Option<&str>,
-) -> Option<String> {
+) -> Option<CachedAudioInfo> {
+    if let Some((plat, native_id, song_id)) = extract_lx_direct_target(track) {
+        let payload = json!({
+            "platform": plat,
+            "nativeId": native_id,
+            "songmid": native_id,
+            "songId": song_id,
+            "hash": if plat == "kg" { native_id.as_str() } else { "" },
+            "title": track.title,
+            "artist": track.artist,
+            "album": track.album,
+            "duration": track.duration,
+            "quality": quality.unwrap_or("320k"),
+        });
+        if let Ok((st, val)) =
+            sidecar_request(state, Method::POST, "/online/lxmusic/audio", Some(payload)).await
+        {
+            if st.is_success() {
+                let url = val.get("url").and_then(|v| v.as_str()).unwrap_or("").trim();
+                if !url.is_empty() {
+                    return Some(CachedAudioInfo {
+                        url: url.to_string(),
+                        is_preview: false,
+                        quality: val.get("quality").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                        platform: val.get("platform").and_then(|v| v.as_str()).unwrap_or(plat).to_string(),
+                        fallback: true,
+                        backup_script: val.get("backupScript").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                        cached_at: Instant::now(),
+                    });
+                }
+            }
+        }
+    }
     if track.title.trim().is_empty() {
         return None;
     }
@@ -1209,7 +1340,15 @@ async fn try_lx_fallback_audio(
     if url.is_empty() {
         None
     } else {
-        Some(url.to_string())
+        Some(CachedAudioInfo {
+            url: url.to_string(),
+            is_preview: false,
+            quality: val.get("quality").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            platform: val.get("platform").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            fallback: true,
+            backup_script: val.get("backupScript").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            cached_at: Instant::now(),
+        })
     }
 }
 
@@ -1227,9 +1366,9 @@ async fn resolve_online_audio_url(
         .lock()
         .unwrap()
         .get(&cache_key)
-        .and_then(|(u, is_preview, ts)| {
-            if ts.elapsed() < ONLINE_AUDIO_CACHE_TTL {
-                Some((u.clone(), *is_preview))
+        .and_then(|info| {
+            if info.cached_at.elapsed() < ONLINE_AUDIO_CACHE_TTL {
+                Some((info.url.clone(), info.is_preview))
             } else {
                 None
             }
@@ -1246,6 +1385,7 @@ async fn resolve_online_audio_url(
         }
         obj.entry("title").or_insert_with(|| json!(track.title));
         obj.entry("artist").or_insert_with(|| json!(track.artist));
+        obj.entry("album").or_insert_with(|| json!(track.album));
         obj.entry("duration").or_insert_with(|| json!(track.duration));
     }
     let res = sidecar_request(
@@ -1269,12 +1409,23 @@ async fn resolve_online_audio_url(
                 .get("preview")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            let res_quality = val.get("quality").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let res_platform = val.get("platform").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let res_fallback = val.get("fallback").and_then(|v| v.as_bool()).unwrap_or(false);
+            let res_backup = val.get("backupScript").and_then(|v| v.as_str()).unwrap_or("").to_string();
             if !u.is_empty() && !is_preview {
-                state
-                    .online_audio_cache
-                    .lock()
-                    .unwrap()
-                    .insert(cache_key, (u.clone(), false, Instant::now()));
+                state.online_audio_cache.lock().unwrap().insert(
+                    cache_key,
+                    CachedAudioInfo {
+                        url: u.clone(),
+                        is_preview: false,
+                        quality: res_quality,
+                        platform: res_platform,
+                        fallback: res_fallback,
+                        backup_script: res_backup,
+                        cached_at: Instant::now(),
+                    },
+                );
                 return Ok((u, false, false));
             }
             if !u.is_empty() {
@@ -1296,22 +1447,30 @@ async fn resolve_online_audio_url(
     };
 
     if track.source != "lxmusic" {
-        if let Some(fb_url) = try_lx_fallback_audio(state, track, quality).await {
+        if let Some(fb_info) = try_lx_fallback_audio(state, track, quality).await {
+            let fb_url = fb_info.url.clone();
             state
                 .online_audio_cache
                 .lock()
                 .unwrap()
-                .insert(cache_key, (fb_url.clone(), false, Instant::now()));
+                .insert(cache_key, fb_info);
             return Ok((fb_url, false, false));
         }
     }
 
     if let Some(u) = preview_url {
-        state
-            .online_audio_cache
-            .lock()
-            .unwrap()
-            .insert(cache_key, (u.clone(), true, Instant::now()));
+        state.online_audio_cache.lock().unwrap().insert(
+            cache_key,
+            CachedAudioInfo {
+                url: u.clone(),
+                is_preview: true,
+                quality: String::new(),
+                platform: String::new(),
+                fallback: false,
+                backup_script: String::new(),
+                cached_at: Instant::now(),
+            },
+        );
         return Ok((u, false, true));
     }
 
@@ -1327,12 +1486,42 @@ fn sanitize_filename(name: &str) -> String {
             _ => c,
         })
         .collect();
-    let trimmed = cleaned.trim().trim_end_matches('.');
+    let trimmed = cleaned.trim().trim_end_matches(|c| c == '.' || c == ' ');
     if trimmed.is_empty() {
-        "track".to_string()
-    } else {
-        trimmed.chars().take(120).collect()
+        return "track".to_string();
     }
+    let stem = trimmed.split('.').next().unwrap_or(trimmed).to_ascii_lowercase();
+    let is_windows_reserved = matches!(
+        stem.as_str(),
+        "con"
+            | "prn"
+            | "aux"
+            | "nul"
+            | "com1"
+            | "com2"
+            | "com3"
+            | "com4"
+            | "com5"
+            | "com6"
+            | "com7"
+            | "com8"
+            | "com9"
+            | "lpt1"
+            | "lpt2"
+            | "lpt3"
+            | "lpt4"
+            | "lpt5"
+            | "lpt6"
+            | "lpt7"
+            | "lpt8"
+            | "lpt9"
+    );
+    let safe = if is_windows_reserved {
+        format!("_{trimmed}")
+    } else {
+        trimmed.to_string()
+    };
+    safe.chars().take(120).collect()
 }
 
 fn audio_ext_from_response(content_type: &str, url: &str) -> &'static str {
@@ -1726,22 +1915,206 @@ async fn send_online_audio_request(
     req.send().await
 }
 
-fn build_audio_stream_response(resp: reqwest::Response) -> Response {
+fn is_non_audio_content_type(ct: &str) -> bool {
+    let lower = ct.to_ascii_lowercase();
+    lower.starts_with("text/")
+        || lower.starts_with("application/json")
+        || lower.starts_with("application/xml")
+        || lower.starts_with("application/xhtml")
+}
+
+fn infer_audio_mime(content_type: Option<&str>, url: &str) -> Option<&'static str> {
+    let ct = content_type.unwrap_or("").trim().to_ascii_lowercase();
+    let needs_fix = ct.is_empty()
+        || ct.starts_with("application/octet-stream")
+        || ct.starts_with("binary/octet-stream");
+    if !needs_fix {
+        return None;
+    }
+    let ext = audio_ext_from_response(&ct, url);
+    Some(match ext {
+        "flac" => "audio/flac",
+        "m4a" | "aac" => "audio/mp4",
+        "ogg" | "opus" => "audio/ogg",
+        "wav" => "audio/wav",
+        _ => "audio/mpeg",
+    })
+}
+
+fn record_audio_error(state: &ServerState, track_id: &str, msg: impl Into<String>) {
+    if let Ok(mut map) = state.last_audio_error.lock() {
+        let now = Instant::now();
+        map.retain(|_, (_, ts)| ts.elapsed() < Duration::from_secs(60));
+        map.insert(track_id.to_string(), (msg.into(), now));
+    }
+}
+
+fn clear_audio_error(state: &ServerState, track_id: &str) {
+    if let Ok(mut map) = state.last_audio_error.lock() {
+        map.remove(track_id);
+    }
+}
+
+async fn get_track_audio_error(
+    State(state): State<ServerState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let error = state
+        .last_audio_error
+        .lock()
+        .ok()
+        .and_then(|map| {
+            map.get(&id).and_then(|(msg, ts)| {
+                if ts.elapsed() < Duration::from_secs(30) {
+                    Some(msg.clone())
+                } else {
+                    None
+                }
+            })
+        })
+        .unwrap_or_default();
+    (StatusCode::OK, Json(json!({ "error": error }))).into_response()
+}
+
+async fn get_track_audio_info(
+    State(state): State<ServerState>,
+    AxumPath(id): AxumPath<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let quality = query.get("quality").map(|s| s.as_str());
+    let cache_key = match quality {
+        Some(q) if !q.is_empty() => format!("{id}|{q}"),
+        _ => id.clone(),
+    };
+    let info = state
+        .online_audio_cache
+        .lock()
+        .unwrap()
+        .get(&cache_key)
+        .and_then(|item| {
+            if item.cached_at.elapsed() < ONLINE_AUDIO_CACHE_TTL {
+                Some(item.clone())
+            } else {
+                None
+            }
+        });
+    let payload = match info {
+        Some(item) => json!({
+            "cached": true,
+            "quality": item.quality,
+            "platform": item.platform,
+            "fallback": item.fallback,
+            "backupScript": item.backup_script,
+            "isPreview": item.is_preview,
+        }),
+        None => json!({
+            "cached": false,
+            "quality": "",
+            "platform": "",
+            "fallback": false,
+            "backupScript": "",
+            "isPreview": false,
+        }),
+    };
+    (
+        StatusCode::OK,
+        [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+        Json(payload),
+    )
+        .into_response()
+}
+
+async fn prefetch_track_audio(
+    State(state): State<ServerState>,
+    AxumPath(id): AxumPath<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let (track, _) = lookup_track(&state, &id);
+    let Some(track) = track else {
+        return (StatusCode::OK, Json(json!({ "ok": false }))).into_response();
+    };
+    if !is_online_source(&track.source) {
+        return (StatusCode::OK, Json(json!({ "ok": false }))).into_response();
+    }
+    let quality = query.get("quality").map(|s| s.as_str());
+    match resolve_online_audio_url(&state, &track, quality).await {
+        Ok(_) => {
+            let cache_key = match quality {
+                Some(q) if !q.is_empty() => format!("{}|{q}", track.id),
+                _ => track.id.clone(),
+            };
+            let info = state
+                .online_audio_cache
+                .lock()
+                .unwrap()
+                .get(&cache_key)
+                .cloned();
+            let payload = match info {
+                Some(item) => json!({
+                    "ok": true,
+                    "quality": item.quality,
+                    "platform": item.platform,
+                    "fallback": item.fallback,
+                }),
+                None => json!({ "ok": true }),
+            };
+            (StatusCode::OK, Json(payload)).into_response()
+        }
+        Err(_) => (StatusCode::OK, Json(json!({ "ok": false }))).into_response(),
+    }
+}
+
+fn build_audio_stream_response(resp: reqwest::Response, stream_url: &str) -> Response {
     let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::OK);
     let mut builder = Response::builder().status(status);
+    let raw_ct = resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok());
+    let fixed_mime = if status.is_success() {
+        infer_audio_mime(raw_ct, stream_url)
+    } else {
+        None
+    };
     for name in [
         header::CONTENT_TYPE,
         header::CONTENT_LENGTH,
         header::CONTENT_RANGE,
         header::ACCEPT_RANGES,
     ] {
+        if name == header::CONTENT_TYPE {
+            if let Some(mime) = fixed_mime {
+                builder = builder.header(header::CONTENT_TYPE, HeaderValue::from_static(mime));
+                continue;
+            }
+        }
         if let Some(val) = resp.headers().get(&name) {
             builder = builder.header(name, val.clone());
+        }
+    }
+    if fixed_mime.is_some() && resp.headers().get(header::CONTENT_TYPE).is_none() {
+        if let Some(mime) = fixed_mime {
+            builder = builder.header(header::CONTENT_TYPE, HeaderValue::from_static(mime));
         }
     }
     builder
         .body(Body::from_stream(resp.bytes_stream()))
         .unwrap_or_else(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Stream error").into_response())
+}
+
+fn upstream_response_invalid(resp: &reqwest::Response) -> Option<String> {
+    if !resp.status().is_success() {
+        return Some(format!("上游音频返回 HTTP {}", resp.status().as_u16()));
+    }
+    let ct = resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if is_non_audio_content_type(ct) {
+        return Some(format!("上游返回非音频内容 ({})", ct.split(';').next().unwrap_or(ct)));
+    }
+    None
 }
 
 async fn stream_track_audio(
@@ -1757,41 +2130,60 @@ async fn stream_track_audio(
 
     if is_online_source(&track.source) {
         let quality = query.get("quality").map(|s| s.as_str());
+        let force_refresh = query.get("refresh").map(|s| s == "1").unwrap_or(false);
+        if force_refresh {
+            evict_online_audio_cache(&state, &track.id, quality);
+        }
         let range = req_headers.get(header::RANGE);
         let (stream_url, from_cache, _) = match resolve_online_audio_url(&state, &track, quality).await
         {
             Ok(res) => res,
-            Err((st, msg)) => return (st, msg).into_response(),
+            Err((st, msg)) => {
+                record_audio_error(&state, &track.id, msg.clone());
+                return (st, msg).into_response();
+            }
         };
 
         let first = send_online_audio_request(&state, &stream_url, range).await;
-        let needs_retry = match &first {
-            Ok(resp) => !resp.status().is_success(),
-            Err(_) => true,
+        let first_err = match &first {
+            Ok(resp) => upstream_response_invalid(resp),
+            Err(e) => Some(format!("音频拉取失败: {e}")),
         };
-        if needs_retry {
+        if let Some(err_msg) = first_err {
             evict_online_audio_cache(&state, &track.id, quality);
             if from_cache {
                 if let Ok((fresh_url, _, _)) = resolve_online_audio_url(&state, &track, quality).await
                 {
                     return match send_online_audio_request(&state, &fresh_url, range).await {
                         Ok(resp) => {
-                            if !resp.status().is_success() {
+                            if let Some(retry_err) = upstream_response_invalid(&resp) {
                                 evict_online_audio_cache(&state, &track.id, quality);
+                                record_audio_error(&state, &track.id, retry_err.clone());
+                                return (StatusCode::BAD_GATEWAY, retry_err).into_response();
                             }
-                            build_audio_stream_response(resp)
+                            clear_audio_error(&state, &track.id);
+                            build_audio_stream_response(resp, &fresh_url)
                         }
                         Err(err) => {
                             evict_online_audio_cache(&state, &track.id, quality);
-                            (StatusCode::BAD_GATEWAY, err.to_string()).into_response()
+                            let msg = format!("音频拉取失败: {err}");
+                            record_audio_error(&state, &track.id, msg.clone());
+                            (StatusCode::BAD_GATEWAY, msg).into_response()
                         }
                     };
                 }
             }
+            record_audio_error(&state, &track.id, err_msg.clone());
+            return (StatusCode::BAD_GATEWAY, err_msg).into_response();
         }
+        clear_audio_error(&state, &track.id);
         return match first {
-            Ok(resp) => build_audio_stream_response(resp),
-            Err(err) => (StatusCode::BAD_GATEWAY, err.to_string()).into_response(),
+            Ok(resp) => build_audio_stream_response(resp, &stream_url),
+            Err(err) => {
+                let msg = format!("音频拉取失败: {err}");
+                record_audio_error(&state, &track.id, msg.clone());
+                (StatusCode::BAD_GATEWAY, msg).into_response()
+            }
         };
     }
 
@@ -2135,6 +2527,42 @@ async fn get_track_cover(
                 }
             }
         }
+        if track.source == "lxmusic" {
+            let meta = track.meta.clone().unwrap_or_else(|| json!({}));
+            if let Ok((st, val)) =
+                sidecar_request(&state, Method::POST, "/online/lxmusic/pic", Some(meta)).await
+            {
+                if st.is_success() {
+                    if let Some(pic_url) = val.get("url").and_then(|v| v.as_str()).filter(|u| !u.is_empty()) {
+                        let mut req = state.http.get(pic_url).header(header::USER_AGENT, BROWSER_UA);
+                        if let Some(referer) = referer_for_url(pic_url) {
+                            req = req.header(header::REFERER, referer);
+                        }
+                        if let Ok(resp) = req.send().await {
+                            if resp.status().is_success() {
+                                let ctype = resp
+                                    .headers()
+                                    .get(header::CONTENT_TYPE)
+                                    .and_then(|v| v.to_str().ok())
+                                    .unwrap_or("image/jpeg")
+                                    .to_string();
+                                if let Ok(bytes) = resp.bytes().await {
+                                    let mut out = (StatusCode::OK, bytes).into_response();
+                                    if let Ok(hv) = HeaderValue::from_str(&ctype) {
+                                        out.headers_mut().insert(header::CONTENT_TYPE, hv);
+                                    }
+                                    out.headers_mut().insert(
+                                        header::CACHE_CONTROL,
+                                        HeaderValue::from_static("public, max-age=86400"),
+                                    );
+                                    return out;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         return fallback_cover();
     }
 
@@ -2219,7 +2647,7 @@ async fn try_auto_match_and_cache(state: &ServerState, track: &TrackRecord) -> S
         if let Ok((st, val)) = sidecar_request(state, Method::GET, &search_qs, None).await {
             if st.is_success() {
                 if let Some(tracks) = val.get("tracks").and_then(|v| v.as_array()) {
-                    let mut best: Option<(i32, String, String)> = None;
+                    let mut candidates: Vec<(i32, String, String)> = Vec::new();
                     for item in tracks {
                         let cand_title = item.get("title").and_then(|v| v.as_str()).unwrap_or("");
                         let cand_artist = item.get("artist").and_then(|v| v.as_str()).unwrap_or("");
@@ -2239,11 +2667,12 @@ async fn try_auto_match_and_cache(state: &ServerState, track: &TrackRecord) -> S
                             cand_artist,
                             cand_dur,
                         );
-                        if score >= 60 && best.as_ref().map_or(true, |(s, _, _)| score > *s) {
-                            best = Some((score, hash.to_string(), cand_title.to_string()));
+                        if score >= 60 {
+                            candidates.push((score, hash.to_string(), cand_title.to_string()));
                         }
                     }
-                    if let Some((_, hash, cand_title)) = best {
+                    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+                    for (_, hash, cand_title) in candidates.into_iter().take(3) {
                         let lqs = format!(
                             "/online/kugou/lyrics?hash={}&title={}",
                             url::form_urlencoded::byte_serialize(hash.as_bytes()).collect::<String>(),
@@ -2257,7 +2686,7 @@ async fn try_auto_match_and_cache(state: &ServerState, track: &TrackRecord) -> S
                                     .unwrap_or("")
                                     .trim()
                                     .to_string();
-                                if !lrc.is_empty() {
+                                if lyric_proxy::has_usable_lyrics(&lrc) {
                                     let _ = save_remote_lyrics(&track.id, &lrc, "");
                                     return lrc;
                                 }
@@ -2287,6 +2716,7 @@ async fn get_track_lyrics(
         let (mut lrc, fia) = read_remote_lyrics(&track.id);
         let mut tlyric = String::new();
         let mut rlyric = String::new();
+        let mut lxlyric = String::new();
         if lrc.is_empty() {
             let meta = track.meta.clone().unwrap_or_else(|| json!({}));
             let qs = match track.source.as_str() {
@@ -2343,6 +2773,33 @@ async fn get_track_lyrics(
                             .to_string();
                     }
                 }
+            } else if track.source == "lxmusic" {
+                if let Ok((st, val)) =
+                    sidecar_request(&state, Method::POST, "/online/lxmusic/lyric", Some(meta)).await
+                {
+                    if st.is_success() {
+                        lrc = val
+                            .get("lyrics")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        tlyric = val
+                            .get("tlyric")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        rlyric = val
+                            .get("rlyric")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        lxlyric = val
+                            .get("lxlyric")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                    }
+                }
             }
         }
         if lrc.trim().is_empty() {
@@ -2351,7 +2808,7 @@ async fn get_track_lyrics(
         return (
             StatusCode::OK,
             [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
-            Json(json!({ "lyrics": lrc, "tlyric": tlyric, "rlyric": rlyric, "fia": fia })),
+            Json(json!({ "lyrics": lrc, "tlyric": tlyric, "rlyric": rlyric, "lxlyric": lxlyric, "fia": fia })),
         )
             .into_response();
     }
@@ -2377,12 +2834,12 @@ async fn get_track_lyrics(
     }
     if let Some(fp) = track.file_path.clone() {
         let (mut lyrics, mut fia) = read_local_lyrics(Path::new(&fp));
-        if lyrics.trim().is_empty() && fia.trim().is_empty() {
+        if !lyric_proxy::has_usable_lyrics(&lyrics) && fia.trim().is_empty() {
             let (cached_lrc, cached_fia) = read_remote_lyrics(&track.id);
             lyrics = cached_lrc;
             fia = cached_fia;
         }
-        if lyrics.trim().is_empty() && fia.trim().is_empty() {
+        if !lyric_proxy::has_usable_lyrics(&lyrics) && fia.trim().is_empty() {
             lyrics = try_auto_match_and_cache(&state, &track).await;
         }
         return (
@@ -2646,5 +3103,63 @@ mod tests {
         assert!(is_likely_preview_duration(180.0, 60.0));
         assert!(!is_likely_preview_duration(240.0, 238.0));
         assert!(!is_likely_preview_duration(50.0, 48.0));
+    }
+
+    #[test]
+    fn audio_stream_mime_and_referer_helpers() {
+        assert_eq!(referer_for_url("https://freetyst.nf.migu.cn/a.flac"), Some("https://music.migu.cn/"));
+        assert!(is_non_audio_content_type("text/html; charset=utf-8"));
+        assert!(is_non_audio_content_type("application/json"));
+        assert!(!is_non_audio_content_type("audio/flac"));
+        assert_eq!(infer_audio_mime(Some("application/octet-stream"), "https://cdn.example/a.flac?k=1"), Some("audio/flac"));
+        assert_eq!(infer_audio_mime(None, "https://cdn.example/a.m4a"), Some("audio/mp4"));
+        assert_eq!(infer_audio_mime(Some("audio/mpeg"), "https://cdn.example/a.mp3"), None);
+    }
+
+    #[test]
+    fn sanitize_filename_guards_windows_reserved_and_trailing_chars() {
+        assert_eq!(sanitize_filename("CON"), "_CON");
+        assert_eq!(sanitize_filename("nul.txt"), "_nul.txt");
+        assert_eq!(sanitize_filename("com1"), "_com1");
+        assert_eq!(sanitize_filename("song . . "), "song");
+        assert_eq!(sanitize_filename("a/b:c*d"), "a_b_c_d");
+    }
+
+    #[test]
+    fn extract_lx_direct_target_maps_native_ids() {
+        let make = |id: &str, source: &str, meta: Option<serde_json::Value>| TrackRecord {
+            id: id.to_string(),
+            source: source.to_string(),
+            title: "t".to_string(),
+            artist: "a".to_string(),
+            album: String::new(),
+            duration: 180.0,
+            file_path: None,
+            folder_root: None,
+            remote_id: None,
+            cover_art_id: None,
+            cover_url: None,
+            meta,
+            has_lyrics: false,
+        };
+        assert_eq!(
+            extract_lx_direct_target(&make("qq:001abc", "qq", Some(json!({ "songmid": "001abc", "songid": 99 })))),
+            Some(("tx", "001abc".to_string(), "99".to_string()))
+        );
+        assert_eq!(
+            extract_lx_direct_target(&make("netease:123456", "netease", None)),
+            Some(("wy", "123456".to_string(), String::new()))
+        );
+        assert_eq!(
+            extract_lx_direct_target(&make("netease:not-digits", "netease", None)),
+            None
+        );
+        let hash = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4";
+        assert_eq!(
+            extract_lx_direct_target(&make(&format!("kugou:{}", hash.to_uppercase()), "kugou", None)),
+            Some(("kg", hash.to_string(), String::new()))
+        );
+        assert_eq!(extract_lx_direct_target(&make("kugou:short", "kugou", None)), None);
+        assert_eq!(extract_lx_direct_target(&make("bodian:123", "bodian", None)), None);
     }
 }

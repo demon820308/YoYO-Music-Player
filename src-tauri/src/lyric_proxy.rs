@@ -259,6 +259,128 @@ pub async fn handle_lyric_proxy(
     }
 }
 
+pub fn strip_leading_track_num(s: &str) -> &str {
+    let trimmed = s.trim_start();
+    let bytes = trimmed.as_bytes();
+    let mut digits = 0;
+    while digits < bytes.len() && digits < 3 && bytes[digits].is_ascii_digit() {
+        digits += 1;
+    }
+    if digits == 0 {
+        return s;
+    }
+    let rest = &trimmed[digits..];
+    let after = if let Some(r) = rest.strip_prefix(" - ") {
+        r
+    } else if let Some(r) = rest
+        .strip_prefix('.')
+        .or_else(|| rest.strip_prefix('、'))
+        .or_else(|| rest.strip_prefix(')'))
+        .or_else(|| rest.strip_prefix('）'))
+        .or_else(|| rest.strip_prefix('_'))
+    {
+        r
+    } else {
+        return s;
+    };
+    let after = after.trim_start();
+    if after.is_empty() {
+        s
+    } else {
+        after
+    }
+}
+
+fn strip_title_noise(s: &str) -> String {
+    let s = strip_leading_track_num(s);
+    let mut out = String::with_capacity(s.len());
+    let mut stack: Vec<char> = Vec::new();
+    for ch in s.chars() {
+        match ch {
+            '(' => stack.push(')'),
+            '（' => stack.push('）'),
+            '[' => stack.push(']'),
+            '【' => stack.push('】'),
+            ')' | '）' | ']' | '】' if stack.last() == Some(&ch) => {
+                stack.pop();
+            }
+            _ if stack.is_empty() => out.push(ch),
+            _ => {}
+        }
+    }
+    let lower = out.to_lowercase();
+    let mut cut_at = out.len();
+    for marker in ["feat.", "ft."] {
+        let mut search_from = 0;
+        while let Some(pos) = lower[search_from..].find(marker) {
+            let abs = search_from + pos;
+            let prefix = out[..abs].trim();
+            if !prefix.is_empty() {
+                let prev = out[..abs].chars().last();
+                if prev.map_or(true, |c| c.is_whitespace()) {
+                    cut_at = cut_at.min(abs);
+                    break;
+                }
+            }
+            search_from = abs + marker.len();
+        }
+    }
+    let cleaned = out[..cut_at].trim();
+    if cleaned.is_empty() {
+        s.trim().to_string()
+    } else {
+        cleaned.to_string()
+    }
+}
+
+fn has_version_tag(s: &str) -> bool {
+    let lower = s.to_lowercase();
+    [
+        "live",
+        "remix",
+        "dj",
+        "伴奏",
+        "纯音乐",
+        "instrumental",
+        "acappella",
+        "cover",
+        "翻唱",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
+fn split_artist_tokens(s: &str) -> Vec<String> {
+    s.split(|c: char| matches!(c, '/' | '、' | '&' | ',' | '，' | ';' | '；' | '+') || c.is_whitespace())
+        .map(normalize_match_text)
+        .filter(|t| !t.is_empty())
+        .collect()
+}
+
+pub fn has_usable_lyrics(lrc: &str) -> bool {
+    for raw_line in lrc.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut body = String::with_capacity(line.len());
+        let mut in_bracket = false;
+        for ch in line.chars() {
+            if ch == '[' {
+                in_bracket = true;
+            } else if ch == ']' && in_bracket {
+                in_bracket = false;
+            } else if !in_bracket {
+                body.push(ch);
+            }
+        }
+        if !body.trim().is_empty() {
+            return true;
+        }
+    }
+    false
+}
+
 fn normalize_match_text(s: &str) -> String {
     s.chars()
         .filter(|c| c.is_alphanumeric())
@@ -279,13 +401,27 @@ pub fn score_candidate(
     if qt.is_empty() || ct.is_empty() {
         return 0;
     }
-    let mut score = if qt == ct {
+    let qt_clean = normalize_match_text(&strip_title_noise(query_title));
+    let ct_clean = normalize_match_text(&strip_title_noise(cand_title));
+
+    let title_score = if qt == ct {
         60
-    } else if ct.contains(&qt) || qt.contains(&ct) {
+    } else if !qt_clean.is_empty() && qt_clean == ct_clean {
+        if has_version_tag(query_title) != has_version_tag(cand_title) {
+            35
+        } else {
+            55
+        }
+    } else if (qt.chars().count() >= 2 && ct.chars().count() >= 2 && (ct.contains(&qt) || qt.contains(&ct)))
+        || (qt_clean.chars().count() >= 2
+            && ct_clean.chars().count() >= 2
+            && (ct_clean.contains(&qt_clean) || qt_clean.contains(&ct_clean)))
+    {
         35
     } else {
         return 0;
     };
+    let mut score = title_score;
 
     let qa = normalize_match_text(query_artist);
     let ca = normalize_match_text(cand_artist);
@@ -294,6 +430,25 @@ pub fn score_candidate(
             score += 30;
         } else if ca.contains(&qa) || qa.contains(&ca) {
             score += 20;
+        } else {
+            let qt_tokens = split_artist_tokens(query_artist);
+            let ca_tokens = split_artist_tokens(cand_artist);
+            let overlap = qt_tokens.iter().any(|qt_tok| {
+                ca_tokens.iter().any(|ca_tok| {
+                    qt_tok == ca_tok
+                        || (qt_tok.chars().count() >= 2
+                            && ca_tok.chars().count() >= 2
+                            && (qt_tok.contains(ca_tok) || ca_tok.contains(qt_tok)))
+                })
+            });
+            if overlap {
+                score += 25;
+            }
+        }
+    } else if qa.is_empty() && !ca.is_empty() && qt.contains(&ca) {
+        score += 20;
+        if title_score == 35 && !ct_clean.is_empty() && qt.contains(&ct_clean) {
+            score += 10;
         }
     }
 
@@ -303,6 +458,8 @@ pub fn score_candidate(
             score += 20;
         } else if diff <= 5.0 {
             score += 10;
+        } else if diff <= 10.0 {
+            score += 5;
         } else if diff > 15.0 {
             score -= 25;
         }
@@ -311,84 +468,279 @@ pub fn score_candidate(
     score
 }
 
+fn build_search_queries(title: &str, artist: &str) -> Vec<String> {
+    let title = title.trim();
+    let artist = artist.trim();
+    if title.is_empty() {
+        return Vec::new();
+    }
+    let make_q = |t: &str| {
+        if artist.is_empty() {
+            t.to_string()
+        } else {
+            format!("{t} {artist}")
+        }
+    };
+    let mut queries = vec![make_q(title)];
+    let clean_title = strip_title_noise(title);
+    if !clean_title.is_empty() && clean_title != title {
+        let clean_q = make_q(&clean_title);
+        if !queries.contains(&clean_q) {
+            queries.push(clean_q);
+        }
+    }
+    queries
+}
+
+async fn auto_match_lyrics_netease(
+    http: &reqwest::Client,
+    title: &str,
+    artist: &str,
+    duration_sec: f64,
+    queries: &[String],
+) -> Option<String> {
+    let mut candidates: Vec<(i32, i64)> = Vec::new();
+    for query in queries {
+        let encoded_q: String = url::form_urlencoded::byte_serialize(query.as_bytes()).collect();
+        let search_url = format!(
+            "https://music.163.com/api/cloudsearch/pc?s={encoded_q}&type=1&limit=8"
+        );
+        let Ok(resp) = http
+            .get(&search_url)
+            .header("Referer", "https://music.163.com/")
+            .header("User-Agent", BROWSER_UA)
+            .timeout(Duration::from_secs(6))
+            .send()
+            .await
+        else {
+            continue;
+        };
+        if !resp.status().is_success() {
+            continue;
+        }
+        let Ok(body) = resp.json::<serde_json::Value>().await else {
+            continue;
+        };
+        let Some(songs) = body.pointer("/result/songs").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        for song in songs {
+            let Some(song_id) = song.get("id").and_then(|v| v.as_i64()) else {
+                continue;
+            };
+            let cand_title = song.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let cand_artist = song
+                .get("ar")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|a| a.get("name").and_then(|n| n.as_str()))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+                .unwrap_or_default();
+            let cand_dur_sec = song.get("dt").and_then(|v| v.as_f64()).unwrap_or(0.0) / 1000.0;
+            let score =
+                score_candidate(title, artist, duration_sec, cand_title, &cand_artist, cand_dur_sec);
+            if score >= 60 {
+                if let Some(existing) = candidates.iter_mut().find(|(_, id)| *id == song_id) {
+                    if score > existing.0 {
+                        existing.0 = score;
+                    }
+                } else {
+                    candidates.push((score, song_id));
+                }
+            }
+        }
+        if !candidates.is_empty() {
+            break;
+        }
+    }
+
+    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    for (_, song_id) in candidates.into_iter().take(3) {
+        let lyric_url = format!(
+            "https://music.163.com/api/song/lyric/v1?id={song_id}&lv=1&tv=-1&rv=-1"
+        );
+        let Ok(lresp) = http
+            .get(&lyric_url)
+            .header("Referer", "https://music.163.com/")
+            .header("User-Agent", BROWSER_UA)
+            .timeout(Duration::from_secs(6))
+            .send()
+            .await
+        else {
+            continue;
+        };
+        if !lresp.status().is_success() {
+            continue;
+        }
+        let Ok(lbody) = lresp.json::<serde_json::Value>().await else {
+            continue;
+        };
+        if let Some(lrc) = lbody.pointer("/lrc/lyric").and_then(|v| v.as_str()) {
+            let trimmed = lrc.trim();
+            if has_usable_lyrics(trimmed) {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+async fn auto_match_lyrics_kugou_public(
+    http: &reqwest::Client,
+    title: &str,
+    artist: &str,
+    duration_sec: f64,
+    queries: &[String],
+) -> Option<String> {
+    use base64::Engine as _;
+
+    let mut candidates: Vec<(i32, String, String, u64)> = Vec::new();
+    for query in queries {
+        let encoded_q: String = url::form_urlencoded::byte_serialize(query.as_bytes()).collect();
+        let search_url = format!(
+            "http://mobilecdn.kugou.com/api/v3/search/song?format=json&keyword={encoded_q}&page=1&pagesize=8&showtype=1"
+        );
+        let Ok(resp) = http
+            .get(&search_url)
+            .header("User-Agent", BROWSER_UA)
+            .timeout(Duration::from_secs(6))
+            .send()
+            .await
+        else {
+            continue;
+        };
+        if !resp.status().is_success() {
+            continue;
+        }
+        let Ok(body) = resp.json::<serde_json::Value>().await else {
+            continue;
+        };
+        let Some(info) = body.pointer("/data/info").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        for item in info {
+            let hash = item.get("hash").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if hash.is_empty() {
+                continue;
+            }
+            let cand_title = item.get("songname").and_then(|v| v.as_str()).unwrap_or("");
+            let cand_artist = item.get("singername").and_then(|v| v.as_str()).unwrap_or("");
+            let cand_dur_sec = item.get("duration").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let score =
+                score_candidate(title, artist, duration_sec, cand_title, cand_artist, cand_dur_sec);
+            if score >= 60 {
+                let dur_ms = (cand_dur_sec * 1000.0).round().max(0.0) as u64;
+                if let Some(existing) = candidates.iter_mut().find(|(_, h, _, _)| h == hash) {
+                    if score > existing.0 {
+                        existing.0 = score;
+                    }
+                } else {
+                    candidates.push((score, hash.to_string(), cand_title.to_string(), dur_ms));
+                }
+            }
+        }
+        if !candidates.is_empty() {
+            break;
+        }
+    }
+
+    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    for (_, hash, cand_title, dur_ms) in candidates.into_iter().take(3) {
+        let encoded_title: String =
+            url::form_urlencoded::byte_serialize(cand_title.as_bytes()).collect();
+        let encoded_hash: String =
+            url::form_urlencoded::byte_serialize(hash.as_bytes()).collect();
+        let krc_search_url = format!(
+            "https://krcs.kugou.com/search?ver=1&man=yes&client=mobi&keyword={encoded_title}&duration={dur_ms}&hash={encoded_hash}"
+        );
+        let Ok(sresp) = http
+            .get(&krc_search_url)
+            .header("User-Agent", BROWSER_UA)
+            .timeout(Duration::from_secs(6))
+            .send()
+            .await
+        else {
+            continue;
+        };
+        if !sresp.status().is_success() {
+            continue;
+        }
+        let Ok(sbody) = sresp.json::<serde_json::Value>().await else {
+            continue;
+        };
+        let Some(first) = sbody
+            .get("candidates")
+            .and_then(|v| v.as_array())
+            .and_then(|a| a.first())
+        else {
+            continue;
+        };
+        let Some(id) = first.get("id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let Some(accesskey) = first
+            .get("accesskey")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let download_url = format!(
+            "https://lyrics.kugou.com/download?ver=1&client=pc&id={}&accesskey={}&fmt=lrc&charset=utf8",
+            url::form_urlencoded::byte_serialize(id.as_bytes()).collect::<String>(),
+            url::form_urlencoded::byte_serialize(accesskey.as_bytes()).collect::<String>()
+        );
+        let Ok(dresp) = http
+            .get(&download_url)
+            .header("User-Agent", BROWSER_UA)
+            .timeout(Duration::from_secs(6))
+            .send()
+            .await
+        else {
+            continue;
+        };
+        if !dresp.status().is_success() {
+            continue;
+        }
+        let Ok(dbody) = dresp.json::<serde_json::Value>().await else {
+            continue;
+        };
+        let Some(encoded) = dbody.get("content").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(encoded.trim()) else {
+            continue;
+        };
+        let Ok(decoded) = String::from_utf8(bytes) else {
+            continue;
+        };
+        let trimmed = decoded.trim();
+        if has_usable_lyrics(trimmed) {
+            return Some(trimmed.to_string());
+        }
+    }
+    None
+}
+
 pub async fn auto_match_lyrics(
     http: &reqwest::Client,
     title: &str,
     artist: &str,
     duration_sec: f64,
 ) -> Option<String> {
-    let title = title.trim();
-    if title.is_empty() {
+    let queries = build_search_queries(title, artist);
+    if queries.is_empty() {
         return None;
     }
-    let query = if artist.trim().is_empty() {
-        title.to_string()
-    } else {
-        format!("{title} {}", artist.trim())
-    };
-    let encoded_q: String = url::form_urlencoded::byte_serialize(query.as_bytes()).collect();
-    let search_url = format!(
-        "https://music.163.com/api/cloudsearch/pc?s={encoded_q}&type=1&limit=8"
-    );
-    let resp = http
-        .get(&search_url)
-        .header("Referer", "https://music.163.com/")
-        .header("User-Agent", BROWSER_UA)
-        .timeout(Duration::from_secs(6))
-        .send()
-        .await
-        .ok()?;
-    if !resp.status().is_success() {
-        return None;
+    if let Some(lrc) =
+        auto_match_lyrics_netease(http, title.trim(), artist.trim(), duration_sec, &queries).await
+    {
+        return Some(lrc);
     }
-    let body: serde_json::Value = resp.json().await.ok()?;
-    let songs = body.pointer("/result/songs")?.as_array()?;
-
-    let mut best: Option<(i32, i64)> = None;
-    for song in songs {
-        let Some(song_id) = song.get("id").and_then(|v| v.as_i64()) else {
-            continue;
-        };
-        let cand_title = song.get("name").and_then(|v| v.as_str()).unwrap_or("");
-        let cand_artist = song
-            .get("ar")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|a| a.get("name").and_then(|n| n.as_str()))
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            })
-            .unwrap_or_default();
-        let cand_dur_sec = song.get("dt").and_then(|v| v.as_f64()).unwrap_or(0.0) / 1000.0;
-        let score = score_candidate(title, artist, duration_sec, cand_title, &cand_artist, cand_dur_sec);
-        if score >= 60 && best.map_or(true, |(s, _)| score > s) {
-            best = Some((score, song_id));
-        }
-    }
-
-    let (_, song_id) = best?;
-    let lyric_url = format!(
-        "https://music.163.com/api/song/lyric/v1?id={song_id}&lv=1&tv=-1&rv=-1"
-    );
-    let lresp = http
-        .get(&lyric_url)
-        .header("Referer", "https://music.163.com/")
-        .header("User-Agent", BROWSER_UA)
-        .timeout(Duration::from_secs(6))
-        .send()
-        .await
-        .ok()?;
-    if !lresp.status().is_success() {
-        return None;
-    }
-    let lbody: serde_json::Value = lresp.json().await.ok()?;
-    let lrc = lbody.pointer("/lrc/lyric")?.as_str()?.trim();
-    if lrc.is_empty() {
-        None
-    } else {
-        Some(lrc.to_string())
-    }
+    auto_match_lyrics_kugou_public(http, title.trim(), artist.trim(), duration_sec, &queries).await
 }
 
 #[cfg(test)]
@@ -418,5 +770,21 @@ mod tests {
         assert!(score_candidate("晴天", "周杰伦", 269.0, "晴天", "周杰伦", 269.5) >= 100);
         assert!(score_candidate("晴天", "周杰伦", 269.0, "七里香", "周杰伦", 299.0) == 0);
         assert!(score_candidate("晴天", "周杰伦", 269.0, "晴天 (Live)", "周杰伦", 310.0) < 60);
+        assert!(score_candidate("01. 晴天 [FLAC]", "", 269.0, "晴天", "周杰伦", 269.0) >= 60);
+        assert!(score_candidate("晴天 (高音质)", "", 269.0, "晴天", "周杰伦", 269.0) >= 60);
+        assert!(
+            score_candidate("千里之外", "周杰伦/费玉清", 256.0, "千里之外", "费玉清 周杰伦", 256.0)
+                >= 100
+        );
+        assert!(score_candidate("周杰伦-晴天", "", 269.0, "晴天", "周杰伦", 269.0) >= 60);
+    }
+
+    #[test]
+    fn checks_usable_lyrics_content() {
+        assert!(!has_usable_lyrics(""));
+        assert!(!has_usable_lyrics("   \n\t  "));
+        assert!(!has_usable_lyrics("[ti:晴天]\n[ar:周杰伦]\n[00:01.00]   "));
+        assert!(has_usable_lyrics("[ti:晴天]\n[00:01.00]故事的小黄花"));
+        assert!(has_usable_lyrics("故事的小黄花\n从出生那年就飘着"));
     }
 }

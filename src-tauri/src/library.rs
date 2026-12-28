@@ -171,16 +171,43 @@ pub fn make_track_id(source: &str, key: &str) -> String {
 }
 
 pub fn parse_filename_fallback(path: &Path) -> (String, String) {
-    let stem = path
+    let raw_stem = path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("Unknown Title")
         .trim();
-    if let Some((a, t)) = stem.split_once(" - ") {
-        let artist = a.trim();
-        let title = t.trim();
-        if !artist.is_empty() && !title.is_empty() {
-            return (title.to_string(), artist.to_string());
+    let stripped = crate::lyric_proxy::strip_leading_track_num(raw_stem);
+    let separators = [" - ", " – ", " — ", " － "];
+    // Only keep stripping a leading "01 - " when another separator follows it.
+    let stem = if stripped != raw_stem
+        && raw_stem
+            .strip_suffix(stripped)
+            .map_or(false, |prefix| prefix.ends_with(" - "))
+        && !separators.iter().any(|sep| stripped.contains(sep))
+    {
+        raw_stem
+    } else {
+        stripped
+    };
+    for sep in separators {
+        if let Some((a, t)) = stem.split_once(sep) {
+            let artist = a.trim();
+            let title = t.trim();
+            if !artist.is_empty() && !title.is_empty() {
+                return (title.to_string(), artist.to_string());
+            }
+        }
+    }
+    if stem.matches('-').count() == 1 {
+        if let Some((a, t)) = stem.split_once('-') {
+            let artist = a.trim();
+            let title = t.trim();
+            if !artist.is_empty()
+                && !title.is_empty()
+                && (!artist.is_ascii() || !title.is_ascii())
+            {
+                return (title.to_string(), artist.to_string());
+            }
         }
     }
     (stem.to_string(), String::new())
@@ -539,6 +566,21 @@ mod tests {
         let (title2, artist2) = parse_filename_fallback(Path::new("C:/music/Unlabeled.flac"));
         assert_eq!(title2, "Unlabeled");
         assert_eq!(artist2, "");
+
+        let (t3, a3) = parse_filename_fallback(Path::new("C:/music/01. 周杰伦 - 晴天.flac"));
+        assert_eq!((t3.as_str(), a3.as_str()), ("晴天", "周杰伦"));
+
+        let (t4, a4) = parse_filename_fallback(Path::new("C:/music/周杰伦-晴天.mp3"));
+        assert_eq!((t4.as_str(), a4.as_str()), ("晴天", "周杰伦"));
+
+        let (t5, a5) = parse_filename_fallback(Path::new("C:/music/周杰伦 — 晴天.flac"));
+        assert_eq!((t5.as_str(), a5.as_str()), ("晴天", "周杰伦"));
+
+        let (t6, a6) = parse_filename_fallback(Path::new("C:/music/Self-Control.mp3"));
+        assert_eq!((t6.as_str(), a6.as_str()), ("Self-Control", ""));
+
+        let (t7, a7) = parse_filename_fallback(Path::new("C:/music/2002年的第一场雪.mp3"));
+        assert_eq!((t7.as_str(), a7.as_str()), ("2002年的第一场雪", ""));
     }
 
     #[test]

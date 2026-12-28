@@ -80,6 +80,7 @@ const state = {
   fiaCache: {},
   parsedLyrics: [],
   parsedTLyrics: [],
+  parsedRLyrics: [],
   drawerOpen: false,
   onlineProvider: "kugou",
   onlineTracks: [],
@@ -322,6 +323,12 @@ let lastMediaMetaKey = "";
 let skipTimer = 0;
 let consecutivePlayErrors = 0;
 let lastFailedTrackId = "";
+let retriedTrackId = "";
+let shownLxAlertKey = "";
+let announcedAudioInfoKey = "";
+let prefetchedNextKey = "";
+let prefetchTimer = 0;
+const LX_PLAT_LABELS = { all: "聚合", wy: "网易云", tx: "QQ", kg: "酷狗", kw: "酷我", mg: "咪咕" };
 
 function showToast(msg, isError = false) {
   if (!toastEl) return;
@@ -356,32 +363,111 @@ function coverUrlFor(track) {
   return `/api/library/tracks/${encodeURIComponent(track.id)}/cover`;
 }
 
-function audioUrlFor(track) {
+function audioUrlFor(track, forceRefresh = false) {
   const base = `/api/library/tracks/${encodeURIComponent(track.id)}/audio`;
+  const params = new URLSearchParams();
   if (track.source === "lxmusic" && state.lxQuality) {
-    return `${base}?quality=${encodeURIComponent(state.lxQuality)}`;
+    params.set("quality", state.lxQuality);
   }
-  return base;
+  if (forceRefresh) {
+    params.set("refresh", "1");
+    params.set("_t", String(Date.now()));
+  }
+  const qs = params.toString();
+  return qs ? `${base}?${qs}` : base;
+}
+
+const INLINE_WORD_TIME_RE = /<(\d{1,2}):(\d{2})(?:[.:](\d{1,3}))?>/g;
+const LRC_OFFSET_RE = /^\[offset:\s*([+-]?\d+)\s*\]$/i;
+
+function parseStampSeconds(minStr, secStr, fracStr) {
+  const min = Number(minStr) || 0;
+  const sec = Number(secStr) || 0;
+  if (!fracStr) return min * 60 + sec;
+  const frac = fracStr.length === 3 ? Number(fracStr) / 1000 : Number(fracStr) / Math.pow(10, fracStr.length);
+  return min * 60 + sec + frac;
+}
+
+function parseInlineEnhancedWords(rawContent, offsetSec) {
+  INLINE_WORD_TIME_RE.lastIndex = 0;
+  const tags = [...rawContent.matchAll(INLINE_WORD_TIME_RE)];
+  if (!tags.length) return { text: rawContent.trim(), words: [] };
+  const words = [];
+  const prefix = rawContent.slice(0, tags[0].index);
+  if (prefix) {
+    const firstT = Math.max(0, parseStampSeconds(tags[0][1], tags[0][2], tags[0][3]) - offsetSec);
+    words.push({ text: prefix, startTime: firstT, endTime: firstT + 0.2 });
+  }
+  for (let i = 0; i < tags.length; i += 1) {
+    const m = tags[i];
+    const startTime = Math.max(0, parseStampSeconds(m[1], m[2], m[3]) - offsetSec);
+    const segStart = m.index + m[0].length;
+    const segEnd = i + 1 < tags.length ? tags[i + 1].index : rawContent.length;
+    const segText = rawContent.slice(segStart, segEnd);
+    const nextStart = i + 1 < tags.length
+      ? Math.max(startTime + 0.05, parseStampSeconds(tags[i + 1][1], tags[i + 1][2], tags[i + 1][3]) - offsetSec)
+      : startTime + 0.35;
+    if (segText) {
+      words.push({ text: segText, startTime, endTime: nextStart });
+    }
+  }
+  const text = rawContent.replace(INLINE_WORD_TIME_RE, "").trim();
+  return { text, words };
+}
+
+const LX_WORD_TIME_RE = /<(\d+),(\d+)>/g;
+
+function parseLxInlineWords(rawContent, lineStartSec, offsetSec) {
+  LX_WORD_TIME_RE.lastIndex = 0;
+  const tags = [...rawContent.matchAll(LX_WORD_TIME_RE)];
+  if (!tags.length) return { text: rawContent.trim(), words: [] };
+  const words = [];
+  for (let i = 0; i < tags.length; i += 1) {
+    const m = tags[i];
+    const startMs = Number(m[1]) || 0;
+    const durMs = Number(m[2]) || 0;
+    const segStart = m.index + m[0].length;
+    const segEnd = i + 1 < tags.length ? tags[i + 1].index : rawContent.length;
+    const segText = rawContent.slice(segStart, segEnd);
+    const startTime = Math.max(0, lineStartSec + startMs / 1000 - offsetSec);
+    const endTime = Math.max(startTime + 0.03, startTime + durMs / 1000);
+    if (segText) words.push({ text: segText, startTime, endTime });
+  }
+  const text = rawContent.replace(LX_WORD_TIME_RE, "").trim();
+  return { text, words };
 }
 
 function parseLrc(text) {
   const out = [];
   if (!text) return out;
   const lines = String(text).split(/\r?\n/);
+  let offsetSec = 0;
+  for (const raw of lines) {
+    const om = raw.trim().match(LRC_OFFSET_RE);
+    if (om) {
+      offsetSec = (Number(om[1]) || 0) / 1000;
+      break;
+    }
+  }
   const re = /\[(\d{1,2}):(\d{2})(?:[.:](\d{1,3}))?\]/g;
   for (const raw of lines) {
     const matches = [...raw.matchAll(re)];
     if (!matches.length) continue;
-    const content = raw.replace(re, "").trim();
+    const body = raw.replace(re, "");
+    const parsed = parseInlineEnhancedWords(body, offsetSec);
     for (const m of matches) {
-      const min = Number(m[1]) || 0;
-      const sec = Number(m[2]) || 0;
-      const fracStr = m[3] || "0";
-      const frac = fracStr.length === 3 ? Number(fracStr) / 1000 : Number(fracStr) / Math.pow(10, fracStr.length);
-      out.push({ t: min * 60 + sec + frac, text: content });
+      const t = Math.max(0, parseStampSeconds(m[1], m[2], m[3]) - offsetSec);
+      const lxParsed = !parsed.words.length ? parseLxInlineWords(body, t, 0) : parsed;
+      const item = { t, startTime: t, text: lxParsed.text, fullText: lxParsed.text };
+      if (lxParsed.words.length) item.words = lxParsed.words;
+      out.push(item);
     }
   }
   out.sort((a, b) => a.t - b.t);
+  for (let i = 0; i < out.length; i += 1) {
+    const nextT = i + 1 < out.length ? out[i + 1].t : out[i].t + 5;
+    out[i].endTime = Math.max(out[i].t + 0.25, nextT);
+  }
   return out;
 }
 
@@ -901,23 +987,27 @@ async function loadLyricsFor(trackId) {
   if (!trackId) {
     state.parsedLyrics = [];
     state.parsedTLyrics = [];
+    state.parsedRLyrics = [];
     return;
   }
   try {
     const res = await apiJson(`/api/library/tracks/${encodeURIComponent(trackId)}/lyrics`);
-    state.lyricsCache[trackId] = res.lyrics || "";
+    const bestLyrics = res.lxlyric || res.lyrics || "";
+    state.lyricsCache[trackId] = bestLyrics;
     state.tlyricsCache[trackId] = res.tlyric || "";
     state.rlyricsCache[trackId] = res.rlyric || "";
     state.fiaCache[trackId] = res.fia || "";
     if (state.selectedTrackId === trackId) {
-      state.parsedLyrics = parseLrc(res.lyrics || "");
+      state.parsedLyrics = parseLrc(bestLyrics);
       state.parsedTLyrics = parseLrc(res.tlyric || "");
+      state.parsedRLyrics = parseLrc(res.rlyric || "");
       notifySubscribers();
     }
   } catch {
     if (state.selectedTrackId === trackId) {
       state.parsedLyrics = [];
       state.parsedTLyrics = [];
+      state.parsedRLyrics = [];
       notifySubscribers();
     }
   }
@@ -970,8 +1060,13 @@ function playAudioWithFeedback() {
 
 async function selectTrack(trackId, autoPlay = true, nextQueue = null, nextSource = null) {
   clearTimeout(skipTimer);
+  clearTimeout(prefetchTimer);
   skipTimer = 0;
+  prefetchTimer = 0;
   lastFailedTrackId = "";
+  retriedTrackId = "";
+  announcedAudioInfoKey = "";
+  prefetchedNextKey = "";
   const track =
     (Array.isArray(nextQueue) ? nextQueue.find((t) => t.id === trackId) : null) ||
     state.queue.find((t) => t.id === trackId) ||
@@ -1003,6 +1098,7 @@ async function selectTrack(trackId, autoPlay = true, nextQueue = null, nextSourc
   syncActiveTrackRows();
   state.parsedLyrics = parseLrc(state.lyricsCache[track.id] || "");
   state.parsedTLyrics = parseLrc(state.tlyricsCache[track.id] || "");
+  state.parsedRLyrics = parseLrc(state.rlyricsCache[track.id] || "");
   notifySubscribers();
   void loadLyricsFor(track.id);
   if (autoPlay) {
@@ -2160,27 +2256,35 @@ function updateLxUI() {
   }
 
   const supported = Object.keys(state.lxStatus?.activeScript?.sources || {});
-  if (supported.length && !supported.includes(state.lxPlatform)) {
-    const pick = ["wy", "tx", "kg", "kw"].find((p) => supported.includes(p));
+  if (supported.length && state.lxPlatform !== "all" && !supported.includes(state.lxPlatform)) {
+    const pick = ["wy", "tx", "kg", "kw", "mg"].find((p) => supported.includes(p));
     if (pick) state.lxPlatform = pick;
   }
   document.querySelectorAll(".lx-plat-btn").forEach((btn) => {
     const p = btn.dataset.plat || "";
     btn.classList.toggle("active", p === state.lxPlatform);
-    btn.disabled = supported.length > 0 && !supported.includes(p);
+    btn.disabled = p !== "all" && supported.length > 0 && !supported.includes(p);
   });
+  const alert = state.lxStatus?.updateAlert;
+  if (alert?.log && state.lxStatus?.activeId) {
+    const alertKey = `${state.lxStatus.activeId}|${alert.log}`;
+    if (alertKey !== shownLxAlertKey) {
+      shownLxAlertKey = alertKey;
+      const hint = alert.updateUrl ? `${alert.log}（${alert.updateUrl}）` : alert.log;
+      showToast(`音源脚本提示：${hint}`, true);
+    }
+  }
   updateLxSummary();
 }
 
 function updateLxSummary() {
   const el = $("lx-summary-label");
   if (!el) return;
-  const platLabels = { wy: "网易云", tx: "QQ", kg: "酷狗", kw: "酷我" };
   const script = state.lxStatus?.activeScript;
   const ver = script?.version ? (/^v/i.test(script.version) ? ` ${script.version}` : ` v${script.version}`) : "";
   const scriptText = script ? `${script.name}${ver}` : "未导入脚本";
   const dirText = effectiveStorageDir() || "默认目录";
-  el.textContent = `${platLabels[state.lxPlatform] || "网易云"} · ${scriptText} · ${dirText}`;
+  el.textContent = `${LX_PLAT_LABELS[state.lxPlatform] || "网易云"} · ${scriptText} · ${dirText}`;
 }
 
 function updateOnlineAccountUI() {
@@ -2269,8 +2373,7 @@ async function runOnlineSearch() {
   state.activePlaylistId = "";
   $("online-playlists").querySelectorAll(".folder-chip.active").forEach((c) => c.classList.remove("active"));
   await withBusy(btn, async () => {
-    const platLabels = { wy: "网易云", tx: "QQ", kg: "酷狗", kw: "酷我" };
-    const label = provider === "lxmusic" ? (platLabels[platform] || PROVIDER_LABELS[provider]) : PROVIDER_LABELS[provider];
+    const label = provider === "lxmusic" ? (LX_PLAT_LABELS[platform] || PROVIDER_LABELS[provider]) : PROVIDER_LABELS[provider];
     state.onlineLoadingText = `正在搜索 ${label}…`;
     renderTracks();
     try {
@@ -2494,9 +2597,21 @@ async function startQrLogin() {
           void loadOnlinePlaylists({ autoSelectFirst: true });
           return;
         }
+        if (chk.status === "failed") {
+          qrPollTimer = 0;
+          const waitHint = chk.retryAfterMs > 0
+            ? `（请等待 ${Math.ceil(chk.retryAfterMs / 1000)} 秒后重试）`
+            : "";
+          statusEl.textContent = chk.message || "登录失败，请刷新重试";
+          setOverlay(`${chk.message || "登录失败"}${waitHint}`, true);
+          return;
+        }
         if (chk.status === "expired") {
           qrPollTimer = 0;
-          setOverlay("二维码已过期", true);
+          const waitHint = chk.retryAfterMs > 0
+            ? `（请等待 ${Math.ceil(chk.retryAfterMs / 1000)} 秒后重试）`
+            : "";
+          setOverlay(`二维码已过期${waitHint}`, true);
           return;
         }
       } catch {}
@@ -3172,6 +3287,53 @@ function bindUI() {
       if (ev === "playing") {
         consecutivePlayErrors = 0;
         lastFailedTrackId = "";
+        retriedTrackId = "";
+        const tr = currentTrack();
+        if (tr && tr.source === "lxmusic") {
+          const infoKey = `${tr.id}|${state.lxQuality || ""}`;
+          if (announcedAudioInfoKey !== infoKey) {
+            announcedAudioInfoKey = infoKey;
+            const qParam = state.lxQuality ? `?quality=${encodeURIComponent(state.lxQuality)}` : "";
+            apiJson(`/api/library/tracks/${encodeURIComponent(tr.id)}/audio-info${qParam}`)
+              .then((info) => {
+                if (!info?.cached || state.selectedTrackId !== tr.id) return;
+                const actualQ = String(info.quality || "");
+                const reqQ = String(state.lxQuality || "");
+                const platName = LX_PLAT_LABELS[info.platform] || info.platform || "";
+                if (info.backupScript) {
+                  showToast(`已切换备用脚本「${info.backupScript}」${actualQ ? ` · ${actualQ}` : ""}`);
+                } else if (info.fallback && platName) {
+                  showToast(`已跨源切换至 ${platName}${actualQ ? ` · ${actualQ}` : ""}`);
+                } else if (actualQ && reqQ && actualQ !== reqQ) {
+                  showToast(`当前仅可用 ${actualQ}，已自动降级`);
+                }
+              })
+              .catch(() => {});
+          }
+        }
+        clearTimeout(prefetchTimer);
+        if (state.loopMode !== "one" && state.loopMode !== "shuffle") {
+          prefetchTimer = setTimeout(() => {
+            const cur = currentTrack();
+            if (!cur || audio.paused) return;
+            const pool = state.queue.length ? state.queue : state.tracks;
+            if (pool.length <= 1) return;
+            const idx = pool.findIndex((t) => t.id === cur.id);
+            const next = pool[(idx + 1) % pool.length];
+            if (!next || next.id === cur.id || !isOnlineSource(next.source)) return;
+            const pKey = `${next.id}|${next.source === "lxmusic" ? (state.lxQuality || "") : ""}`;
+            if (prefetchedNextKey === pKey) return;
+            prefetchedNextKey = pKey;
+            const qs = next.source === "lxmusic" && state.lxQuality
+              ? `?quality=${encodeURIComponent(state.lxQuality)}`
+              : "";
+            fetch(`/api/library/tracks/${encodeURIComponent(next.id)}/prefetch${qs}`, { method: "POST" }).catch(() => {});
+          }, 3000);
+        }
+      }
+      if (ev === "pause") {
+        clearTimeout(prefetchTimer);
+        prefetchTimer = 0;
       }
       if (ev === "play") ensureAnalyser();
       if (ev === "play" || ev === "pause") syncActiveTrackRows();
@@ -3189,11 +3351,39 @@ function bindUI() {
   document.addEventListener("pointerdown", resumeAudioCtx, { passive: true });
   document.addEventListener("keydown", resumeAudioCtx, { passive: true });
 
-  audio.addEventListener("error", () => {
+  audio.addEventListener("error", async () => {
     const code = audio.error?.code;
     const tr = currentTrack();
+    if (tr && isOnlineSource(tr.source) && retriedTrackId !== tr.id) {
+      retriedTrackId = tr.id;
+      const resumeSec = Number.isFinite(audio.currentTime) && audio.currentTime > 1 ? audio.currentTime : 0;
+      showToast(resumeSec > 0 ? "音源链接过期，正在刷新并续播…" : "音源链接失效，正在刷新重试…");
+      if (resumeSec > 0) {
+        const onMeta = () => {
+          if (currentTrack()?.id !== tr.id) return;
+          const dur = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : resumeSec + 1;
+          try {
+            audio.currentTime = Math.min(resumeSec, Math.max(0, dur - 0.5));
+          } catch {}
+        };
+        audio.addEventListener("loadedmetadata", onMeta, { once: true });
+      }
+      audio.src = audioUrlFor(tr, true);
+      audio.load();
+      audio.play().catch(() => {});
+      return;
+    }
+    let detail = "";
+    if (tr && isOnlineSource(tr.source)) {
+      try {
+        const res = await apiJson(`/api/library/tracks/${encodeURIComponent(tr.id)}/audio-error`);
+        detail = typeof res?.error === "string" ? res.error.trim() : "";
+      } catch {}
+    }
+    if (tr && state.selectedTrackId !== tr.id) return;
     const msg =
-      tr?.source === "local" && (code === 4 || code === 2)
+      detail ||
+      (tr?.source === "local" && (code === 4 || code === 2)
         ? "本地音频文件可能已移动、删除或格式不受支持，可点击「重新扫描」更新曲库"
         : code === 2
         ? "网络错误，音频加载失败"
@@ -3201,7 +3391,7 @@ function bindUI() {
         ? "音频解码失败"
         : code === 4
         ? "不支持的音频格式或音源不可用（可能需要登录/VIP）"
-        : "音频播放失败";
+        : "音频播放失败");
     handlePlayFailure(msg);
   });
 
@@ -3739,17 +3929,50 @@ function searchByArtist(track) {
   renderTracks();
 }
 
+function readStoredTrackOffsetMs(trackId) {
+  if (!trackId) return 0;
+  try {
+    const map = JSON.parse(localStorage.getItem("yoyo_folia_lyric_offset_by_track_v1") || "{}");
+    const v = Number(map?.[trackId]);
+    return Number.isFinite(v) ? v : 0;
+  } catch {
+    return 0;
+  }
+}
+
 function getCustomVisualizerSnapshot() {
   const t = currentTrack();
+  const trackId = t ? t.id : "";
+  const folia = frame?.contentWindow?.__YOYO_FOLIA_LYRICS__;
+  const useFolia = Boolean(folia && folia.trackId === trackId && Array.isArray(folia.lines));
+  const offsetMs = useFolia ? (Number(folia.offsetMs) || 0) : readStoredTrackOffsetMs(trackId);
+  const currentTime = useFolia && typeof folia.getCurrentTime === "function"
+    ? folia.getCurrentTime()
+    : Math.max(0, Number(audio.currentTime || 0) + offsetMs / 1000);
+  const lyrics = useFolia && folia.lines.length ? folia.lines : state.parsedLyrics;
+  const hasWordTimings = useFolia
+    ? Boolean(folia.isWordByWord)
+    : lyrics.some((line) => Array.isArray(line?.words) && line.words.length > 0);
   return {
-    trackId: t ? t.id : "",
+    trackId,
     title: t ? t.title : "YoYO Music",
     artist: t ? formatTrackArtist(t) : "",
-    currentTime: Number(audio.currentTime || 0),
+    currentTime,
+    offsetMs,
     paused: audio.paused || audio.ended,
     energy: getAudioEnergy(),
-    lyrics: state.parsedLyrics,
+    lyrics,
+    currentLineIndex: useFolia && folia.lines.length && Number.isInteger(folia.currentLineIndex)
+      ? folia.currentLineIndex
+      : undefined,
+    isWordByWord: hasWordTimings,
+    isDaylight: useFolia && typeof folia.isDaylight === "boolean" ? folia.isDaylight : undefined,
+    showTranslation: useFolia
+      ? (folia.showSubtitleTranslation !== false && !folia.hideTranslationSubtitle)
+      : true,
+    subtitleContentMode: useFolia ? (folia.subtitleContentMode || "translation") : "translation",
     tlyrics: state.parsedTLyrics,
+    rlyrics: state.parsedRLyrics,
   };
 }
 
@@ -3768,9 +3991,28 @@ let customVisualizerMode = (() => {
 })();
 let syncingFoliaMode = false;
 
+function setFoliaStageHidden(doc, hidden) {
+  if (!doc?.documentElement) return;
+  if (hidden) {
+    if (!doc.getElementById("yoyo-custom-vis-guard") && doc.head) {
+      const style = doc.createElement("style");
+      style.id = "yoyo-custom-vis-guard";
+      style.textContent =
+        'html[data-yoyo-custom-vis="1"] [data-yoyo-folia-stage="1"]{visibility:hidden!important;pointer-events:none!important;}';
+      doc.head.appendChild(style);
+    }
+    doc.documentElement.dataset.yoyoCustomVis = "1";
+  } else {
+    delete doc.documentElement.dataset.yoyoCustomVis;
+  }
+}
+
 function stopAllCustomVisualizers(exceptMode = "") {
   for (const [key, vis] of Object.entries(CUSTOM_VISUALIZERS)) {
     if (key !== exceptMode) vis.stop();
+  }
+  if (!exceptMode) {
+    setFoliaStageHidden(frame?.contentDocument, false);
   }
 }
 
@@ -3794,6 +4036,7 @@ function syncCustomVisualizer() {
   if (active) {
     setFoliaModeQuietly("still");
     if (frame.contentDocument?.body) {
+      setFoliaStageHidden(frame.contentDocument, true);
       active.start(frame.contentDocument);
     }
   }

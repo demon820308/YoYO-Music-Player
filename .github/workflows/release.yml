@@ -131,12 +131,16 @@ jobs:
           tagName: v__VERSION__
           releaseName: YoYO Music v__VERSION__
           releaseBody: |
-            ## v0.2.2 更新说明
+            ## v0.2.3 更新说明
 
-            ### 问题修复与更新体验优化
-            - **启用应用内自动更新签名**：内置 Ed25519 公钥并对更新清单签名，安装 v0.2.2 后，后续版本支持软件内一键下载、校验并自动安装。
-            - **修复“浏览器下载”与文件定位按钮无响应**：补齐 `open_external_url` 与 `reveal_in_explorer` 的 Tauri 权限配置。
-            - **加固发布清单流程**：过滤非语义化版本标签（如模型文件 Release）及空资产清单，防止覆盖 `latest.json`，并在发布后自动刷新 jsDelivr CDN 缓存。
+            ### 歌词解析与沉浸式体验升级
+            - **逐字时间轴与多轨道副歌词**：支持增强型逐字 LRC、LRC `[offset]` 偏移标签及罗马音/翻译副歌词轨道；沉浸式动效「甲骨矩阵」与「落英缤纷」同步支持逐字进度与翻译/罗马音显示。
+            - **歌词自动匹配与本地文件名解析优化**：增强标题去噪、候选评分与多级检索，新增酷狗公开歌词回退并过滤无效纯元信息歌词；优化本地曲目文件名的前导序号与多种分隔符识别。
+            - **修复沉浸式工具栏定位**：更新沉浸式右侧工具栏样式选择器，避免布局错位。
+
+            ### 在线播放与稳定性优化
+            - **QQ 音乐会话保活与音质回退**：新增登录态定时刷新、401 状态自动校验与更清晰的扫码提示，优化音质降级链路并自动跳过试听片段。
+            - **预取与播放容错增强**：新增下一曲音频预取、音频流 MIME 类型智能推断与播放失败自动刷新重试机制，提升切歌速度与播放稳定性。
           releaseDraft: false
           prerelease: false
 
@@ -151,7 +155,7 @@ jobs:
           Copy-Item "src-tauri/target/release/yoyo-music.exe" "$outDir/"
           Copy-Item "assets/immersive" "$outDir/assets/immersive" -Recurse
           Copy-Item "frontend" "$outDir/frontend" -Recurse
-          Copy-Item "sidecar/music-bridge.cjs", "sidecar/lxmusic.cjs", "sidecar/align-lyrics.py" "$outDir/sidecar/"
+          Copy-Item "sidecar/music-bridge.cjs", "sidecar/lxmusic.cjs", "sidecar/lx-worker.cjs", "sidecar/align-lyrics.py" "$outDir/sidecar/"
           Copy-Item "sidecar/models/mms_fa_vocab.json" "$outDir/sidecar/models/mms_fa_vocab.json"
           Copy-Item "sidecar/node_modules" "$outDir/sidecar/node_modules" -Recurse
           Copy-Item "sidecar/runtime" "$outDir/sidecar/runtime" -Recurse

@@ -184,15 +184,69 @@ function drawOracleGlyph(ctx, glyphIdx, cx, cy, halfSize, color, lineWidth, alph
   ctx.restore();
 }
 
+const INLINE_WORD_TIME_RE = /<\d{1,2}:\d{2}(?:[.:]\d{1,3})?>/g;
+
+function lineStartOf(item) {
+  const v = item?.startTime ?? item?.t ?? item?.time;
+  return Number.isFinite(v) ? v : NaN;
+}
+
+function lineTextOf(item) {
+  return String(item?.fullText ?? item?.text ?? "").replace(INLINE_WORD_TIME_RE, "").trim();
+}
+
 export function findActiveLyricIndex(lines, currentTime) {
   if (!Array.isArray(lines) || !lines.length) return -1;
   const t = Number(currentTime || 0) + 0.08;
   let idx = -1;
   for (let i = 0; i < lines.length; i += 1) {
-    if (lines[i].t <= t) idx = i;
+    if (lineStartOf(lines[i]) <= t) idx = i;
     else break;
   }
   return idx;
+}
+
+function findAuxLyricAt(auxLines, lineTime) {
+  if (!Array.isArray(auxLines) || !auxLines.length || !Number.isFinite(lineTime)) return "";
+  let best = "";
+  let bestDiff = 0.65;
+  for (let i = 0; i < auxLines.length; i += 1) {
+    const diff = Math.abs(lineStartOf(auxLines[i]) - lineTime);
+    if (diff < bestDiff) {
+      bestDiff = diff;
+      best = lineTextOf(auxLines[i]);
+    }
+  }
+  return best;
+}
+
+function resolveSubtitleText(line, state) {
+  if (!line || state.showTranslation === false) return "";
+  const mode = state.subtitleContentMode || "translation";
+  if (mode === "none") return "";
+  const lt = lineStartOf(line);
+  const trans = String(line.translation || "").trim() || findAuxLyricAt(state.tlyrics, lt);
+  const roman = String(line.romanization || "").trim() || findAuxLyricAt(state.rlyrics, lt);
+  if (mode === "romanization") return roman;
+  if (mode === "both") return trans || roman;
+  return trans;
+}
+
+function buildTokenWordTimings(words, lineStart) {
+  if (!Array.isArray(words) || !words.length || !Number.isFinite(lineStart)) return null;
+  const charTimings = [];
+  for (const w of words) {
+    const wt = String(w?.text || "").replace(/\s+/g, "");
+    if (!wt) continue;
+    const s = Number.isFinite(w.startTime) ? Math.max(0, w.startTime - lineStart) : 0;
+    const e = Number.isFinite(w.endTime) ? Math.max(s + 0.08, w.endTime - lineStart) : s + 0.28;
+    const chars = Array.from(wt);
+    const step = (e - s) / Math.max(1, chars.length);
+    for (let i = 0; i < chars.length; i += 1) {
+      charTimings.push({ start: s + i * step, end: s + (i + 1) * step });
+    }
+  }
+  return charTimings.length ? charTimings : null;
 }
 
 const PASS_THROUGH_RE = /^[\s,.;:!?'"()[\]{}<>·—–\-~，。、；：！？「」『』（）【】《》…]$/;
@@ -268,12 +322,19 @@ export function splitLyricColumns(text, maxUnitsPerCol = 8) {
 
 // Deterministic per-token decode stage for vertical "Oracle Bone -> Modern Script" cascade.
 // Returns: { stage: "waiting" | "decoding" | "locked", flash: 0..1, dropOffset: 0..1, glyphIdx: number }
-export function computeCharDecodeState(tokenText, slotIndex, totalSlots, elapsedSec, lineSeed = 0) {
+export function computeCharDecodeState(tokenText, slotIndex, totalSlots, elapsedSec, lineSeed = 0, wordTiming = null) {
   const ch = String(tokenText || "");
   const n = Math.max(1, totalSlots);
-  const stagger = Math.min(0.068, 0.72 / n);
-  const decodeDuration = 0.28;
-  const start = slotIndex * stagger;
+  let start;
+  let decodeDuration;
+  if (wordTiming && Number.isFinite(wordTiming.start)) {
+    decodeDuration = Math.max(0.16, Math.min(0.32, (wordTiming.end - wordTiming.start) * 0.72 || 0.22));
+    start = Math.max(0, wordTiming.start - decodeDuration * 0.65);
+  } else {
+    const stagger = Math.min(0.068, 0.72 / n);
+    decodeDuration = 0.28;
+    start = slotIndex * stagger;
+  }
   const lockAt = start + decodeDuration;
 
   if (!ch || PASS_THROUGH_RE.test(ch)) {
@@ -359,6 +420,8 @@ export function createMatrixOracleVisualizer(getState) {
   let lineFlash = 0;
 
   let activeKey = "";
+  let lastTrackId = "";
+  let lastAudioTime = 0;
   let lineSeed = 1;
   let lastSide = 1; // alternates left (-1) and right (+1) across the middle band
 
@@ -603,7 +666,7 @@ export function createMatrixOracleVisualizer(getState) {
     if (cracks.length > 6) cracks.shift();
   }
 
-  function spawnLyricDrop(mainText, subText, nowSec) {
+  function spawnLyricDrop(mainText, subText, nowSec, lineStart = NaN, words = null) {
     // Mark all currently active drops as exiting so they accelerate downward & dissolve.
     for (const d of lyricDrops) {
       if (d.phase === "active") {
@@ -643,6 +706,9 @@ export function createMatrixOracleVisualizer(getState) {
       rightColX = Math.max(minRightX, Math.min(maxRightX, target));
     }
 
+    const charTimings = buildTokenWordTimings(words, lineStart);
+    let charCursor = 0;
+
     // Build column geometry (col 0 = rightmost, flowing right-to-left) with subtle organic vertical stagger.
     let slotCursor = 0;
     let maxColHeight = 0;
@@ -653,10 +719,19 @@ export function createMatrixOracleVisualizer(getState) {
       for (const tok of tokens) {
         const slotH = tok.units * cellStep;
         if (!tok.isSpace) {
+          const nonWsLen = Array.from(String(tok.text || "").replace(/\s+/g, "")).length;
+          let wordTiming = null;
+          if (charTimings && nonWsLen > 0 && charCursor < charTimings.length) {
+            const startEntry = charTimings[charCursor];
+            const endEntry = charTimings[Math.min(charTimings.length - 1, charCursor + nonWsLen - 1)];
+            wordTiming = { start: startEntry.start, end: endEntry.end };
+          }
+          charCursor += nonWsLen;
           items.push({
             tok,
             relY: yAcc + slotH * 0.5,
             slotIdx: slotCursor,
+            wordTiming,
           });
           slotCursor += 1;
         }
@@ -705,6 +780,8 @@ export function createMatrixOracleVisualizer(getState) {
     lyricDrops.push({
       phase: "active",
       enterTs: nowSec,
+      lineStart,
+      hasWordTimings: Boolean(charTimings),
       seed: lineSeed,
       fontSize,
       cellStep,
@@ -902,33 +979,57 @@ export function createMatrixOracleVisualizer(getState) {
 
   function drawLyricDrops(nowSec, state, dt, paused, reducedMotion, beams) {
     const lines = Array.isArray(state.lyrics) ? state.lyrics : [];
-    const tlines = Array.isArray(state.tlyrics) ? state.tlyrics : [];
-    const activeIdx = findActiveLyricIndex(lines, state.currentTime);
+    const curTime = Number(state.currentTime || 0);
+    const trackId = String(state.trackId || "");
+
+    if (trackId !== lastTrackId || curTime < lastAudioTime - 1.5) {
+      lastTrackId = trackId;
+      activeKey = "";
+      lyricDrops = [];
+    }
+    lastAudioTime = curTime;
+
+    const activeIdx = Number.isInteger(state.currentLineIndex) && state.currentLineIndex < lines.length
+      ? state.currentLineIndex
+      : findActiveLyricIndex(lines, curTime);
 
     let mainText = "";
     let subText = "";
     let key = "";
+    let activeLine = null;
 
-    if (activeIdx >= 0) {
-      mainText = String(lines[activeIdx]?.text || "").trim();
-      const tIdx = findActiveLyricIndex(tlines, state.currentTime);
-      if (tIdx >= 0) subText = String(tlines[tIdx]?.text || "").trim();
-      key = `L:${state.trackId}:${activeIdx}:${mainText}`;
-    } else {
+    if (activeIdx >= 0 && lines[activeIdx]) {
+      activeLine = lines[activeIdx];
+      mainText = lineTextOf(activeLine);
+      subText = resolveSubtitleText(activeLine, state);
+      key = `L:${trackId}:${activeIdx}:${mainText}:${subText}`;
+    } else if (!lines.length || activeIdx < 0) {
       mainText = String(state.title || "YoYO Music").trim();
       subText = String(state.artist || "").trim();
-      key = `T:${state.trackId}:${mainText}`;
+      key = `T:${trackId}:${mainText}`;
     }
 
     if (key !== activeKey && width > 0 && height > 0) {
       activeKey = key;
-      lineFlash = 1;
-      spawnLyricDrop(mainText, subText, nowSec);
+      if (mainText) {
+        lineFlash = 1;
+        const words = state.isWordByWord && Array.isArray(activeLine?.words) ? activeLine.words : null;
+        spawnLyricDrop(mainText, subText, nowSec, activeLine ? lineStartOf(activeLine) : NaN, words);
+      } else {
+        for (const d of lyricDrops) {
+          if (d.phase === "active") {
+            d.phase = "exiting";
+            d.exitElapsed = 0;
+            d.exitSpeed = 34;
+          }
+        }
+      }
     }
 
     // Subtle Lumiere-style spatial anticipation: faint upcoming line floating across the opposite side.
-    if (activeIdx >= 0 && lines[activeIdx + 1]?.text) {
-      drawUpcomingPhantom(String(lines[activeIdx + 1].text || "").trim(), nowSec);
+    if (activeIdx >= 0 && activeIdx + 1 < lines.length) {
+      const nextText = lineTextOf(lines[activeIdx + 1]);
+      if (nextText) drawUpcomingPhantom(nextText, nowSec);
     }
 
     for (let i = lyricDrops.length - 1; i >= 0; i -= 1) {
@@ -1014,7 +1115,17 @@ export function createMatrixOracleVisualizer(getState) {
             continue;
           }
 
-          const dec = computeCharDecodeState(item.tok.text, item.slotIdx, drop.totalSlots, elapsed, drop.seed);
+          const decodeElapsed = drop.hasWordTimings && Number.isFinite(drop.lineStart)
+            ? Math.max(0, curTime - drop.lineStart)
+            : elapsed;
+          const dec = computeCharDecodeState(
+            item.tok.text,
+            item.slotIdx,
+            drop.totalSlots,
+            decodeElapsed,
+            drop.seed,
+            drop.hasWordTimings ? item.wordTiming : null,
+          );
           const beamLight = sampleOracleBeam(col.x, cy, beams);
 
           if (dec.stage === "waiting") {
