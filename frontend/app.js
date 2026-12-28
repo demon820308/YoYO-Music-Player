@@ -129,14 +129,9 @@ let freqData = null;
 let preampNode = null;
 let bassBoostNode = null;
 let limiterNode = null;
+let makeupGainNode = null;
 let fadeGainNode = null;
-let widenerLL = null;
-let widenerLR = null;
-let widenerRL = null;
-let widenerRR = null;
-let convolverNode = null;
-let reverbDryNode = null;
-let reverbWetNode = null;
+let effectChain = null;
 let pauseFadeTimer = 0;
 let eqFilters = [];
 let eqEnabled = false;
@@ -146,33 +141,112 @@ let spatialWidth = 0;
 let reverbMix = 0;
 let nightMode = false;
 
-const AUDIO_FX_PRESETS = {
-  flat: { enabled: false, gains: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0], bassBoost: 0, spatialWidth: 0, reverbMix: 0, nightMode: false },
-  pop: { enabled: true, gains: [1, 2, 3, 1, 0, -1, 1, 2, 3, 2], bassBoost: 2, spatialWidth: 15, reverbMix: 0, nightMode: false },
-  vocal: { enabled: true, gains: [-2, -1, 0, 2, 4, 4, 2, 0, -1, -2], bassBoost: 0, spatialWidth: 10, reverbMix: 8, nightMode: false },
-  rock: { enabled: true, gains: [4, 3, 2, 0, -1, 0, 2, 3, 4, 3], bassBoost: 3, spatialWidth: 25, reverbMix: 5, nightMode: false },
-  bass: { enabled: true, gains: [6, 5, 3, 1, 0, 0, 0, 1, 2, 1], bassBoost: 6, spatialWidth: 15, reverbMix: 0, nightMode: false },
-  night: { enabled: true, gains: [1, 0, -1, 0, 1, 1, 0, -1, -2, -2], bassBoost: 0, spatialWidth: 0, reverbMix: 0, nightMode: true },
-  acg: { enabled: true, gains: [2, 2, 1, 0, 1, 2, 3, 4, 4, 3], bassBoost: 2, spatialWidth: 25, reverbMix: 8, nightMode: false },
-  edm: { enabled: true, gains: [5, 4, 2, 0, -2, -1, 1, 3, 4, 3], bassBoost: 5, spatialWidth: 40, reverbMix: 10, nightMode: false },
-  jazz: { enabled: true, gains: [2, 2, 1, 1, 0, 0, 1, 2, 2, 1], bassBoost: 1, spatialWidth: 30, reverbMix: 15, nightMode: false },
-  cinema: { enabled: true, gains: [5, 4, 2, 0, -1, 1, 2, 3, 3, 2], bassBoost: 5, spatialWidth: 75, reverbMix: 22, nightMode: false },
-  rap: { enabled: true, gains: [5, 4, 3, 1, -1, 0, 2, 2, 1, 1], bassBoost: 5, spatialWidth: 15, reverbMix: 0, nightMode: false },
-  chill: { enabled: true, gains: [1, 1, 0, 0, 1, 1, 2, 2, 2, 1], bassBoost: 0, spatialWidth: 35, reverbMix: 18, nightMode: false },
+const DEFAULT_CHAIN_EFFECTS = Object.freeze({
+  highpass: 20,
+  lowpass: 20000,
+  drive: 0,
+  crush: 0,
+  wow: 0,
+  noise: 0,
+  width: 1,
+  space: 0,
+  punch: 0,
+});
+const CHAIN_EFFECT_BOUNDS = {
+  highpass: [20, 2000],
+  lowpass: [500, 20000],
+  drive: [0, 1],
+  crush: [0, 1],
+  wow: [0, 1],
+  noise: [0, 1],
+  width: [0, 2],
+  space: [0, 1],
+  punch: [0, 1],
 };
+let fxEffects = { ...DEFAULT_CHAIN_EFFECTS };
+
+function normalizeChainEffects(raw, legacySpatial, legacyReverb) {
+  const src = raw && typeof raw === "object" ? raw : {};
+  const out = {};
+  for (const [k, [min, max]] of Object.entries(CHAIN_EFFECT_BOUNDS)) {
+    let val;
+    if (Object.hasOwn(src, k) && Number.isFinite(Number(src[k]))) {
+      val = Number(src[k]);
+    } else if (k === "width" && legacySpatial !== undefined && Number.isFinite(Number(legacySpatial))) {
+      val = Number((1 + Math.max(0, Math.min(100, Number(legacySpatial))) * 0.009).toFixed(2));
+    } else if (k === "space" && legacyReverb !== undefined && Number.isFinite(Number(legacyReverb))) {
+      val = Number((Math.max(0, Math.min(40, Number(legacyReverb))) / 100).toFixed(2));
+    } else {
+      val = DEFAULT_CHAIN_EFFECTS[k];
+    }
+    out[k] = Number(Math.max(min, Math.min(max, val)).toFixed(4));
+  }
+  return out;
+}
+
+function chainEffectsEqual(a, b) {
+  return Object.keys(CHAIN_EFFECT_BOUNDS).every(
+    (k) => Math.abs((a?.[k] ?? DEFAULT_CHAIN_EFFECTS[k]) - (b?.[k] ?? DEFAULT_CHAIN_EFFECTS[k])) < 1e-4
+  );
+}
+
+const MAX_CUSTOM_FX_PRESETS = 6;
+const EQ_LOUDNESS_WEIGHTS = [0.06, 0.08, 0.1, 0.12, 0.14, 0.16, 0.14, 0.1, 0.06, 0.04];
+let customFxPresets = [];
+let lastCustomFx = null;
+
+const AUDIO_FX_PRESETS = {
+  flat: { enabled: false, gains: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0], bassBoost: 0, spatialWidth: 0, reverbMix: 0 },
+  pop: { enabled: true, gains: [1, 2, 3, 1, 0, -1, 1, 2, 3, 2], bassBoost: 2, spatialWidth: 15, reverbMix: 0 },
+  vocal: { enabled: true, gains: [-2, -1, 0, 2, 4, 4, 2, 0, -1, -2], bassBoost: 0, spatialWidth: 10, reverbMix: 8 },
+  rock: { enabled: true, gains: [4, 3, 2, 0, -1, 0, 2, 3, 4, 3], bassBoost: 3, spatialWidth: 25, reverbMix: 5 },
+  bass: { enabled: true, gains: [6, 5, 3, 1, 0, 0, 0, 1, 2, 1], bassBoost: 6, spatialWidth: 15, reverbMix: 0 },
+  acg: { enabled: true, gains: [2, 2, 1, 0, 1, 2, 3, 4, 4, 3], bassBoost: 2, spatialWidth: 25, reverbMix: 8 },
+  edm: { enabled: true, gains: [5, 4, 2, 0, -2, -1, 1, 3, 4, 3], bassBoost: 5, spatialWidth: 40, reverbMix: 10 },
+  jazz: { enabled: true, gains: [2, 2, 1, 1, 0, 0, 1, 2, 2, 1], bassBoost: 1, spatialWidth: 30, reverbMix: 15 },
+  cinema: { enabled: true, gains: [5, 4, 2, 0, -1, 1, 2, 3, 3, 2], bassBoost: 5, spatialWidth: 75, reverbMix: 22 },
+  rap: { enabled: true, gains: [5, 4, 3, 1, -1, 0, 2, 2, 1, 1], bassBoost: 5, spatialWidth: 15, reverbMix: 0 },
+  chill: { enabled: true, gains: [1, 1, 0, 0, 1, 1, 2, 2, 2, 1], bassBoost: 0, spatialWidth: 35, reverbMix: 18 },
+};
+for (const p of Object.values(AUDIO_FX_PRESETS)) {
+  p.effects = normalizeChainEffects(null, p.spatialWidth, p.reverbMix);
+}
+
+function sanitizeFxSnapshot(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const gains = Array.isArray(raw.gains) && raw.gains.length === 10
+    ? raw.gains.map((g) => Math.max(-12, Math.min(12, Number(g) || 0)))
+    : null;
+  if (!gains) return null;
+  const spatial = Number.isFinite(Number(raw.spatialWidth)) ? Math.max(0, Math.min(100, Number(raw.spatialWidth))) : 0;
+  const reverb = Number.isFinite(Number(raw.reverbMix)) ? Math.max(0, Math.min(40, Number(raw.reverbMix))) : 0;
+  return {
+    enabled: Boolean(raw.enabled),
+    gains,
+    bassBoost: Number.isFinite(Number(raw.bassBoost)) ? Math.max(0, Math.min(8, Number(raw.bassBoost))) : 0,
+    spatialWidth: spatial,
+    reverbMix: reverb,
+    effects: normalizeChainEffects(raw.effects, spatial, reverb),
+  };
+}
+
+function fxParamsMatch(p) {
+  return (
+    Boolean(p.enabled) === eqEnabled &&
+    Number(p.bassBoost || 0) === bassBoostDb &&
+    chainEffectsEqual(normalizeChainEffects(p.effects, p.spatialWidth, p.reverbMix), fxEffects) &&
+    Array.isArray(p.gains) &&
+    p.gains.length === 10 &&
+    p.gains.every((v, i) => Number(v) === eqGains[i])
+  );
+}
 
 function matchAudioFxPreset() {
   for (const [key, p] of Object.entries(AUDIO_FX_PRESETS)) {
-    if (
-      p.enabled === eqEnabled &&
-      p.bassBoost === bassBoostDb &&
-      p.spatialWidth === spatialWidth &&
-      p.reverbMix === reverbMix &&
-      p.nightMode === nightMode &&
-      p.gains.every((v, i) => v === eqGains[i])
-    ) {
-      return key;
-    }
+    if (fxParamsMatch(p)) return key;
+  }
+  for (const p of customFxPresets) {
+    if (fxParamsMatch(p)) return p.id;
   }
   return "custom";
 }
@@ -204,7 +278,18 @@ function syncAudioFxUi() {
   const reverbVal = $("fx-reverb-val");
   if (reverbVal) reverbVal.textContent = `${Math.round(reverbMix)}%`;
   const presetSel = $("fx-preset-select");
-  if (presetSel) presetSel.value = matchAudioFxPreset();
+  if (presetSel) {
+    presetSel.querySelectorAll('option[data-custom-fx="1"]').forEach((el) => el.remove());
+    const customOpt = presetSel.querySelector('option[value="custom"]');
+    customFxPresets.forEach((p) => {
+      const opt = document.createElement("option");
+      opt.value = p.id;
+      opt.textContent = p.label;
+      opt.dataset.customFx = "1";
+      presetSel.insertBefore(opt, customOpt || null);
+    });
+    presetSel.value = matchAudioFxPreset();
+  }
 }
 
 function fadeInAudio(ms = 20) {
@@ -262,7 +347,21 @@ function loadAudioFx() {
     if (Number.isFinite(Number(saved.reverbMix))) {
       reverbMix = Math.max(0, Math.min(40, Number(saved.reverbMix)));
     }
+    fxEffects = normalizeChainEffects(saved.effects, spatialWidth, reverbMix);
     if (typeof saved.nightMode === "boolean") nightMode = saved.nightMode;
+    if (Array.isArray(saved.customPresets)) {
+      customFxPresets = saved.customPresets
+        .map((item) => {
+          const snap = sanitizeFxSnapshot(item);
+          if (!snap || typeof item.id !== "string" || !item.id.trim()) return null;
+          const label = String(item.label || "").trim().slice(0, 12) || "自定义预设";
+          return { id: item.id.trim(), label, ...snap };
+        })
+        .filter(Boolean)
+        .slice(0, MAX_CUSTOM_FX_PRESETS);
+    }
+    const loadedLast = sanitizeFxSnapshot(saved.lastCustom);
+    if (loadedLast) lastCustomFx = loadedLast;
   } catch {}
 }
 
@@ -270,32 +369,329 @@ function saveAudioFx() {
   try {
     localStorage.setItem(
       AUDIO_FX_KEY,
-      JSON.stringify({ enabled: eqEnabled, gains: eqGains, bassBoost: bassBoostDb, spatialWidth, reverbMix, nightMode })
+      JSON.stringify({
+        enabled: eqEnabled,
+        gains: eqGains,
+        bassBoost: bassBoostDb,
+        spatialWidth,
+        reverbMix,
+        effects: { ...fxEffects },
+        nightMode,
+        customPresets: customFxPresets,
+        lastCustom: lastCustomFx,
+      })
     );
   } catch {}
 }
 
 function calcPreampGain() {
   if (!eqEnabled) return 1;
+  let weightedPos = 0;
+  for (let i = 0; i < 10; i += 1) {
+    if (eqGains[i] > 0) weightedPos += eqGains[i] * EQ_LOUDNESS_WEIGHTS[i];
+  }
   const maxEq = Math.max(0, ...eqGains);
-  const widthAtten = spatialWidth > 0 ? (spatialWidth / 100) * 2 : 0;
-  const attenDb = Math.min(18, maxEq + bassBoostDb * 0.6 + widthAtten);
+  const attenDb = Math.min(6, weightedPos * 0.85 + maxEq * 0.15 + bassBoostDb * 0.25 + Math.max(0, fxEffects.width - 1) * 0.8);
   return Math.pow(10, -attenDb / 20);
 }
 
-function createImpulseResponse(ctx, seconds = 1.4, decay = 2.6) {
-  const rate = ctx.sampleRate;
-  const length = Math.max(1, Math.floor(rate * seconds));
-  const preDelay = Math.floor(rate * 0.012);
-  const buf = ctx.createBuffer(2, length, rate);
-  for (let ch = 0; ch < 2; ch++) {
+// 以下效果链算法移植自 Folia src/services/audioEffects/。
+function createSaturationCurve(amount) {
+  if (amount <= 0) return null;
+  const shape = 1 + amount * 4;
+  const scale = Math.tanh(shape);
+  const refAmp = 0.5;
+  const cycles = 1024;
+  let energy = 0;
+  for (let i = 0; i < cycles; i += 1) {
+    const inp = refAmp * Math.sin((2 * Math.PI * i) / cycles);
+    const shaped = Math.tanh(shape * inp) / scale;
+    energy += shaped * shaped;
+  }
+  const shapedRms = Math.sqrt(energy / cycles);
+  const comp = shapedRms > 0 ? (refAmp / Math.SQRT2) / shapedRms : 1;
+  const curve = new Float32Array(1024);
+  for (let i = 0; i < 1024; i += 1) {
+    const inp = (i / 1023) * 2 - 1;
+    curve[i] = (Math.tanh(shape * inp) / scale) * comp;
+  }
+  return curve;
+}
+
+function createBitCrushCurve(amount) {
+  if (amount <= 0) return null;
+  const bits = 16 - Math.sqrt(amount) * 12;
+  const steps = Math.max(2, 2 ** (bits - 1));
+  const curve = new Float32Array(8192);
+  for (let i = 0; i < 8192; i += 1) {
+    const inp = (i / 8191) * 2 - 1;
+    curve[i] = Math.max(-1, Math.min(1, Math.round(inp * steps) / steps));
+  }
+  return curve;
+}
+
+function createVinylNoiseBuffer(ctx) {
+  const length = Math.max(1, Math.floor(ctx.sampleRate * 3));
+  const buf = ctx.createBuffer(2, length, ctx.sampleRate);
+  for (let ch = 0; ch < 2; ch += 1) {
     const data = buf.getChannelData(ch);
-    for (let i = preDelay; i < length; i++) {
-      const t = (i - preDelay) / Math.max(1, length - preDelay);
-      data[i] = (Math.random() * 2 - 1) * Math.pow(1 - t, decay);
+    let crackle = 0;
+    for (let i = 0; i < length; i += 1) {
+      if (Math.random() < 0.0007) crackle = Math.random() * 2 - 1;
+      crackle *= 0.88;
+      data[i] = (Math.random() * 2 - 1) * 0.12 + crackle * 0.9;
     }
   }
   return buf;
+}
+
+function createReverbImpulse(ctx, seconds = 2.2, decay = 2.8) {
+  const length = Math.max(1, Math.floor(ctx.sampleRate * seconds));
+  const buf = ctx.createBuffer(2, length, ctx.sampleRate);
+  for (let ch = 0; ch < 2; ch += 1) {
+    const data = buf.getChannelData(ch);
+    for (let i = 0; i < length; i += 1) {
+      const progress = i / length;
+      data[i] = (Math.random() * 2 - 1) * (1 - progress) ** decay;
+    }
+  }
+  return buf;
+}
+
+function createHostEffectChain(ctx, input, output) {
+  const mkGain = (v) => {
+    const g = ctx.createGain();
+    g.gain.value = v;
+    return g;
+  };
+  const mkRelease = () => {
+    let timer = null;
+    return {
+      cancel: () => { if (timer !== null) { clearTimeout(timer); timer = null; } },
+      schedule: (fn) => { if (timer === null) timer = setTimeout(() => { timer = null; fn(); }, 800); },
+    };
+  };
+
+  const highpass = ctx.createBiquadFilter();
+  highpass.type = "highpass";
+  highpass.Q.value = 0.7;
+  highpass.frequency.value = 20;
+
+  const lowpass = ctx.createBiquadFilter();
+  lowpass.type = "lowpass";
+  lowpass.Q.value = 0.7;
+  lowpass.frequency.value = Math.min(20000, ctx.sampleRate * 0.475);
+
+  const filterBypass = mkGain(1);
+  const filterReturn = mkGain(0);
+
+  const drive = ctx.createWaveShaper();
+  drive.oversample = "4x";
+  const crush = ctx.createWaveShaper();
+
+  const wowDelay = ctx.createDelay(0.2);
+  wowDelay.delayTime.value = 0;
+
+  const stereoInput = ctx.createGain();
+  stereoInput.channelCount = 2;
+  stereoInput.channelCountMode = "explicit";
+  stereoInput.channelInterpretation = "speakers";
+  const splitter = ctx.createChannelSplitter(2);
+  const merger = ctx.createChannelMerger(2);
+  const leftDirect = mkGain(1);
+  const rightDirect = mkGain(1);
+  const leftCross = mkGain(0);
+  const rightCross = mkGain(0);
+
+  const compressor = ctx.createDynamicsCompressor();
+  compressor.threshold.value = 0;
+  compressor.knee.value = 30;
+  compressor.ratio.value = 1;
+  compressor.attack.value = 0.008;
+  compressor.release.value = 0.18;
+  const makeup = mkGain(1);
+  const dry = mkGain(1);
+  const wetSend = mkGain(1);
+  const wet = mkGain(0);
+  const noiseGain = mkGain(0);
+
+  // 截止滤波器默认走旁路，避免 20 Hz 高通相移在原声状态下抬高波峰。
+  input.connect(filterBypass);
+  input.connect(highpass);
+  highpass.connect(lowpass);
+  lowpass.connect(filterReturn);
+  filterBypass.connect(drive);
+  filterReturn.connect(drive);
+  drive.connect(crush);
+  crush.connect(wowDelay);
+  wowDelay.connect(stereoInput);
+  stereoInput.connect(splitter);
+  splitter.connect(leftDirect, 0, 0);
+  splitter.connect(rightCross, 1, 0);
+  splitter.connect(leftCross, 0, 0);
+  splitter.connect(rightDirect, 1, 0);
+  leftDirect.connect(merger, 0, 0);
+  rightCross.connect(merger, 0, 0);
+  leftCross.connect(merger, 0, 1);
+  rightDirect.connect(merger, 0, 1);
+  merger.connect(compressor);
+  compressor.connect(makeup);
+  makeup.connect(dry);
+  makeup.connect(wetSend);
+  dry.connect(output);
+  wet.connect(output);
+  noiseGain.connect(output);
+
+  let lastDrive = -1;
+  let lastCrush = -1;
+  let convolver = null;
+  const reverbRelease = mkRelease();
+  let noiseSrc = null;
+  let noiseFilter = null;
+  const noiseRelease = mkRelease();
+  let wowLfo = null;
+  let flutterLfo = null;
+  let wowDepth = null;
+  let flutterDepth = null;
+  const wowRelease = mkRelease();
+
+  const teardownReverb = () => {
+    if (!convolver) return;
+    try { wetSend.disconnect(convolver); } catch {}
+    try { convolver.disconnect(); } catch {}
+    convolver = null;
+  };
+  const teardownNoise = () => {
+    if (noiseSrc) {
+      try { noiseSrc.stop(); } catch {}
+      try { noiseSrc.disconnect(); } catch {}
+      noiseSrc = null;
+    }
+    try { noiseFilter?.disconnect(); } catch {}
+    noiseFilter = null;
+  };
+  const teardownWow = () => {
+    [wowLfo, flutterLfo].forEach((osc) => {
+      if (!osc) return;
+      try { osc.stop(); } catch {}
+      try { osc.disconnect(); } catch {}
+    });
+    try { wowDepth?.disconnect(); } catch {}
+    try { flutterDepth?.disconnect(); } catch {}
+    wowLfo = null;
+    flutterLfo = null;
+    wowDepth = null;
+    flutterDepth = null;
+  };
+  const startLfo = (freq) => {
+    const osc = ctx.createOscillator();
+    osc.frequency.value = freq;
+    const depth = ctx.createGain();
+    depth.gain.value = 0;
+    osc.connect(depth);
+    depth.connect(wowDelay.delayTime);
+    osc.start();
+    return { osc, depth };
+  };
+
+  return {
+    apply(nextEffects, nextEnabled, immediate = false) {
+      const active = nextEnabled ? normalizeChainEffects(nextEffects) : DEFAULT_CHAIN_EFFECTS;
+      const t = ctx.currentTime;
+      const ramp = (param, val, tc = 0.03) => {
+        param.cancelScheduledValues(t);
+        if (immediate) param.setValueAtTime(val, t);
+        else param.setTargetAtTime(val, t, tc);
+      };
+
+      ramp(highpass.frequency, active.highpass);
+      ramp(lowpass.frequency, Math.min(active.lowpass, ctx.sampleRate * 0.475));
+      const filtersNeutral = active.highpass <= DEFAULT_CHAIN_EFFECTS.highpass
+        && active.lowpass >= DEFAULT_CHAIN_EFFECTS.lowpass;
+      ramp(filterBypass.gain, filtersNeutral ? 1 : 0);
+      ramp(filterReturn.gain, filtersNeutral ? 0 : 1);
+
+      if (active.drive !== lastDrive) {
+        lastDrive = active.drive;
+        drive.curve = createSaturationCurve(active.drive);
+      }
+      if (active.crush !== lastCrush) {
+        lastCrush = active.crush;
+        crush.curve = createBitCrushCurve(active.crush);
+      }
+
+      if (active.wow > 0) {
+        wowRelease.cancel();
+        if (!wowLfo) {
+          const w = startLfo(0.7);
+          wowLfo = w.osc;
+          wowDepth = w.depth;
+          const f = startLfo(6.8);
+          flutterLfo = f.osc;
+          flutterDepth = f.depth;
+        }
+        ramp(wowDelay.delayTime, 0.012, 0.08);
+        ramp(wowDepth.gain, active.wow * 0.0045, 0.08);
+        ramp(flutterDepth.gain, active.wow * 0.0006, 0.08);
+      } else {
+        ramp(wowDelay.delayTime, 0, 0.08);
+        if (wowDepth && flutterDepth) {
+          ramp(wowDepth.gain, 0, 0.08);
+          ramp(flutterDepth.gain, 0, 0.08);
+          wowRelease.schedule(teardownWow);
+        }
+      }
+
+      if (active.noise > 0) {
+        noiseRelease.cancel();
+        if (!noiseSrc) {
+          noiseFilter = ctx.createBiquadFilter();
+          noiseFilter.type = "bandpass";
+          noiseFilter.frequency.value = 2600;
+          noiseFilter.Q.value = 0.5;
+          noiseSrc = ctx.createBufferSource();
+          noiseSrc.buffer = createVinylNoiseBuffer(ctx);
+          noiseSrc.loop = true;
+          noiseSrc.connect(noiseFilter);
+          noiseFilter.connect(noiseGain);
+          noiseSrc.start();
+        }
+        ramp(noiseGain.gain, (active.noise ** 1.4) * 0.55, 0.12);
+      } else {
+        ramp(noiseGain.gain, 0, 0.12);
+        if (noiseSrc) noiseRelease.schedule(teardownNoise);
+      }
+
+      if (active.space > 0) {
+        reverbRelease.cancel();
+        if (!convolver) {
+          convolver = ctx.createConvolver();
+          convolver.normalize = true;
+          convolver.buffer = createReverbImpulse(ctx);
+          wetSend.connect(convolver);
+          convolver.connect(wet);
+        }
+        ramp(wet.gain, active.space * 0.75, 0.08);
+        ramp(dry.gain, 1 - active.space * 0.2, 0.08);
+      } else {
+        ramp(wet.gain, 0, 0.08);
+        ramp(dry.gain, 1, 0.08);
+        if (convolver) reverbRelease.schedule(teardownReverb);
+      }
+
+      const direct = (1 + active.width) / 2;
+      const cross = (1 - active.width) / 2;
+      ramp(leftDirect.gain, direct);
+      ramp(rightDirect.gain, direct);
+      ramp(leftCross.gain, cross);
+      ramp(rightCross.gain, cross);
+
+      ramp(compressor.threshold, -6 - active.punch * 26);
+      ramp(compressor.ratio, 1 + active.punch * 7);
+      ramp(compressor.knee, 30 - active.punch * 18);
+      ramp(makeup.gain, Math.pow(10, (active.punch * 3) / 20));
+    },
+  };
 }
 
 function applyAudioEffects(immediate = false) {
@@ -311,23 +707,17 @@ function applyAudioEffects(immediate = false) {
   if (eqFilters.length === 10) {
     eqFilters.forEach((f, i) => setParam(f.gain, eqEnabled ? eqGains[i] : 0));
   }
-  // M/S 等效矩阵：k=0 时原样直通，单声道人声始终居中。
-  const k = eqEnabled ? (spatialWidth / 100) * 0.45 : 0;
-  setParam(widenerLL?.gain, 1 + k);
-  setParam(widenerLR?.gain, -k);
-  setParam(widenerRL?.gain, -k);
-  setParam(widenerRR?.gain, 1 + k);
-  const mix = eqEnabled ? reverbMix / 100 : 0;
-  setParam(reverbDryNode?.gain, 1 - mix * 0.35);
-  setParam(reverbWetNode?.gain, mix);
+  effectChain?.apply(fxEffects, eqEnabled, immediate);
   if (limiterNode) {
-    // 夜间模式使用更低阈值与中等压缩比均衡响度；平时仅作防爆音软限幅。
-    setParam(limiterNode.threshold, nightMode ? -18 : -2, 0.03);
+    // 夜间模式使用更低阈值与中等压缩比均衡响度；平时仅作柔和防爆音软限幅。
+    setParam(limiterNode.threshold, nightMode ? -18 : -1, 0.03);
     setParam(limiterNode.knee, nightMode ? 12 : 6, 0.03);
-    setParam(limiterNode.ratio, nightMode ? 5 : 12, 0.03);
-    setParam(limiterNode.attack, nightMode ? 0.005 : 0.003, 0.03);
-    setParam(limiterNode.release, nightMode ? 0.18 : 0.1, 0.03);
+    setParam(limiterNode.ratio, nightMode ? 5 : 10, 0.03);
+    setParam(limiterNode.attack, nightMode ? 0.005 : 0.002, 0.03);
+    setParam(limiterNode.release, nightMode ? 0.18 : 0.08, 0.03);
   }
+  // 夜间压缩压低动态峰值后，用独立增益补回整体响度。
+  setParam(makeupGainNode?.gain, nightMode ? Math.pow(10, 3.5 / 20) : 1, 0.03);
 }
 
 loadAudioFx();
@@ -590,6 +980,8 @@ function ensureAnalyser() {
     });
 
     limiterNode = audioCtx.createDynamicsCompressor();
+    makeupGainNode = audioCtx.createGain();
+    makeupGainNode.gain.value = 1;
     fadeGainNode = audioCtx.createGain();
     fadeGainNode.gain.value = 1;
 
@@ -603,37 +995,10 @@ function ensureAnalyser() {
       node = f;
     });
 
-    const splitter = audioCtx.createChannelSplitter(2);
-    const merger = audioCtx.createChannelMerger(2);
-    widenerLL = audioCtx.createGain();
-    widenerLR = audioCtx.createGain();
-    widenerRL = audioCtx.createGain();
-    widenerRR = audioCtx.createGain();
-    node.connect(splitter);
-    splitter.connect(widenerLL, 0);
-    splitter.connect(widenerRL, 0);
-    splitter.connect(widenerLR, 1);
-    splitter.connect(widenerRR, 1);
-    widenerLL.connect(merger, 0, 0);
-    widenerLR.connect(merger, 0, 0);
-    widenerRL.connect(merger, 0, 1);
-    widenerRR.connect(merger, 0, 1);
+    effectChain = createHostEffectChain(audioCtx, node, limiterNode);
 
-    convolverNode = audioCtx.createConvolver();
-    convolverNode.buffer = createImpulseResponse(audioCtx);
-    const reverbLp = audioCtx.createBiquadFilter();
-    reverbLp.type = "lowpass";
-    reverbLp.frequency.value = 5500;
-    reverbDryNode = audioCtx.createGain();
-    reverbWetNode = audioCtx.createGain();
-    merger.connect(reverbDryNode);
-    reverbDryNode.connect(limiterNode);
-    merger.connect(convolverNode);
-    convolverNode.connect(reverbLp);
-    reverbLp.connect(reverbWetNode);
-    reverbWetNode.connect(limiterNode);
-
-    limiterNode.connect(fadeGainNode);
+    limiterNode.connect(makeupGainNode);
+    makeupGainNode.connect(fadeGainNode);
     fadeGainNode.connect(audioCtx.destination);
     applyAudioEffects(true);
     freqData = new Uint8Array(analyser.frequencyBinCount);
@@ -643,14 +1008,9 @@ function ensureAnalyser() {
     analyser = null;
     preampNode = null;
     bassBoostNode = null;
-    widenerLL = null;
-    widenerLR = null;
-    widenerRL = null;
-    widenerRR = null;
-    convolverNode = null;
-    reverbDryNode = null;
-    reverbWetNode = null;
+    effectChain = null;
     limiterNode = null;
+    makeupGainNode = null;
     fadeGainNode = null;
     freqData = null;
   }
@@ -677,6 +1037,14 @@ function getAudioEnergy() {
   return { power, bass, lowMid, mid, vocal, treble, active: bass + mid + vocal > 0.008, spectrum: freqData };
 }
 
+function emitAudioFxChange() {
+  const detail = getAudioEffects();
+  try {
+    window.dispatchEvent(new CustomEvent("yoyo-audio-fx-change", { detail }));
+  } catch {}
+  return detail;
+}
+
 function setAudioEffects(opts = {}) {
   if (typeof opts.enabled === "boolean") eqEnabled = opts.enabled;
   if (Array.isArray(opts.gains) && opts.gains.length === 10) {
@@ -685,21 +1053,125 @@ function setAudioEffects(opts = {}) {
   if (opts.bassBoost !== undefined && Number.isFinite(Number(opts.bassBoost))) {
     bassBoostDb = Math.max(0, Math.min(8, Number(opts.bassBoost)));
   }
-  if (opts.spatialWidth !== undefined && Number.isFinite(Number(opts.spatialWidth))) {
-    spatialWidth = Math.max(0, Math.min(100, Number(opts.spatialWidth)));
-  }
-  if (opts.reverbMix !== undefined && Number.isFinite(Number(opts.reverbMix))) {
-    reverbMix = Math.max(0, Math.min(40, Number(opts.reverbMix)));
+  if (opts.effects && typeof opts.effects === "object") {
+    fxEffects = normalizeChainEffects({ ...fxEffects, ...opts.effects });
+    spatialWidth = Math.round(Math.max(0, Math.min(100, ((fxEffects.width - 1) / 0.9) * 100)));
+    reverbMix = Math.round(Math.max(0, Math.min(40, fxEffects.space * 100)));
+  } else {
+    if (opts.spatialWidth !== undefined && Number.isFinite(Number(opts.spatialWidth))) {
+      spatialWidth = Math.max(0, Math.min(100, Number(opts.spatialWidth)));
+      fxEffects = { ...fxEffects, width: Number((1 + spatialWidth * 0.009).toFixed(2)) };
+    }
+    if (opts.reverbMix !== undefined && Number.isFinite(Number(opts.reverbMix))) {
+      reverbMix = Math.max(0, Math.min(40, Number(opts.reverbMix)));
+      fxEffects = { ...fxEffects, space: Number((reverbMix / 100).toFixed(2)) };
+    }
   }
   if (typeof opts.nightMode === "boolean") nightMode = opts.nightMode;
+  if (matchAudioFxPreset() === "custom") {
+    lastCustomFx = {
+      enabled: eqEnabled,
+      gains: [...eqGains],
+      bassBoost: bassBoostDb,
+      spatialWidth,
+      reverbMix,
+      effects: { ...fxEffects },
+    };
+  }
   saveAudioFx();
   applyAudioEffects();
   syncAudioFxUi();
-  return getAudioEffects();
+  return emitAudioFxChange();
 }
 
 function getAudioEffects() {
-  return { enabled: eqEnabled, gains: [...eqGains], bassBoost: bassBoostDb, spatialWidth, reverbMix, nightMode };
+  return {
+    enabled: eqEnabled,
+    gains: [...eqGains],
+    bassBoost: bassBoostDb,
+    spatialWidth,
+    reverbMix,
+    effects: { ...fxEffects },
+    nightMode,
+    activePreset: matchAudioFxPreset(),
+    customPresets: customFxPresets.map((p) => ({
+      ...p,
+      gains: [...p.gains],
+      effects: normalizeChainEffects(p.effects, p.spatialWidth, p.reverbMix),
+    })),
+    hasLastCustom: Boolean(lastCustomFx),
+    maxCustomPresets: MAX_CUSTOM_FX_PRESETS,
+  };
+}
+
+function applyLastCustomAudioFx() {
+  if (!lastCustomFx) return false;
+  setAudioEffects(lastCustomFx);
+  return true;
+}
+
+function nextCustomFxLabel() {
+  const used = new Set(customFxPresets.map((p) => p.label));
+  for (let i = 1; i <= MAX_CUSTOM_FX_PRESETS; i += 1) {
+    const candidate = `自定义 ${i}`;
+    if (!used.has(candidate)) return candidate;
+  }
+  return `自定义 ${customFxPresets.length + 1}`;
+}
+
+function saveCustomAudioFxPreset(name = "", overwriteId = "") {
+  const trimmedName = String(name || "").trim().slice(0, 12);
+  const existingIdx = overwriteId ? customFxPresets.findIndex((p) => p.id === overwriteId) : -1;
+  if (existingIdx >= 0) {
+    const prev = customFxPresets[existingIdx];
+    customFxPresets[existingIdx] = {
+      ...prev,
+      label: trimmedName || prev.label,
+      enabled: eqEnabled,
+      gains: [...eqGains],
+      bassBoost: bassBoostDb,
+      spatialWidth,
+      reverbMix,
+      effects: { ...fxEffects },
+    };
+    saveAudioFx();
+    applyAudioEffects();
+    syncAudioFxUi();
+    return { ok: true, id: prev.id, state: emitAudioFxChange() };
+  }
+  if (customFxPresets.length >= MAX_CUSTOM_FX_PRESETS) {
+    return { ok: false, reason: "limit", state: getAudioEffects() };
+  }
+  const id = `custom_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+  const label = trimmedName || nextCustomFxLabel();
+  customFxPresets.push({
+    id,
+    label,
+    enabled: eqEnabled,
+    gains: [...eqGains],
+    bassBoost: bassBoostDb,
+    spatialWidth,
+    reverbMix,
+    effects: { ...fxEffects },
+  });
+  saveAudioFx();
+  applyAudioEffects();
+  syncAudioFxUi();
+  return { ok: true, id, state: emitAudioFxChange() };
+}
+
+function deleteCustomAudioFxPreset(id) {
+  const next = customFxPresets.filter((p) => p.id !== id);
+  if (next.length !== customFxPresets.length) {
+    customFxPresets = next;
+    saveAudioFx();
+    syncAudioFxUi();
+  }
+  return emitAudioFxChange();
+}
+
+function resetAudioEffects() {
+  return setAudioEffects({ ...AUDIO_FX_PRESETS.flat, nightMode: false });
 }
 
 function setEqualizer(enabled, gains) {
@@ -1326,6 +1798,47 @@ function toggleMute() {
   notifySubscribers();
 }
 
+const VOLUME_KEY_STEP = 0.05;
+
+function isBlockingOverlayOpen() {
+  if (isContextMenuOpen()) return true;
+  if (folderDropdownMenu && !folderDropdownMenu.hidden) return true;
+  return [
+    "qr-modal",
+    "preview-confirm-modal",
+    "storage-modal",
+    "update-modal",
+    "lx-settings-modal",
+  ].some((id) => {
+    const el = $(id);
+    return Boolean(el && !el.hidden);
+  });
+}
+
+function handleVolumeArrowKey(e) {
+  if (e.key !== "ArrowUp" && e.key !== "ArrowDown") return false;
+  if (e.defaultPrevented || e.isComposing || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) {
+    return false;
+  }
+  if (isBlockingOverlayOpen()) return false;
+  // Use duck-typed closest() because iframe events come from another realm.
+  if (
+    typeof e.target?.closest === "function" &&
+    e.target.closest(
+      "input, textarea, select, [contenteditable='true'], [contenteditable=''], [role='slider'], [role='listbox'], [role='menu']"
+    )
+  ) {
+    return false;
+  }
+  e.preventDefault();
+  const base = audio.muted ? 0 : (Number.isFinite(audio.volume) ? audio.volume : 0.9);
+  const delta = e.key === "ArrowUp" ? VOLUME_KEY_STEP : -VOLUME_KEY_STEP;
+  const next = Math.max(0, Math.min(1, Math.round((base + delta) * 100) / 100));
+  setVolume(next);
+  showToast(`音量 ${Math.round(next * 100)}%`);
+  return true;
+}
+
 function cycleLoop() {
   const idx = LOOP_MODES.indexOf(state.loopMode);
   state.loopMode = LOOP_MODES[(idx + 1) % LOOP_MODES.length];
@@ -1458,6 +1971,10 @@ function installBridge() {
     setEqualizer,
     setAudioEffects,
     getAudioEffects,
+    applyLastCustomAudioFx,
+    saveCustomAudioFxPreset,
+    deleteCustomAudioFxPreset,
+    resetAudioEffects,
     setSleepTimer,
     setAudioOutputDevice,
     shuffle: shuffleQueue,
@@ -3535,6 +4052,7 @@ function bindUI() {
   });
 
   window.addEventListener("keydown", (e) => {
+    if (handleVolumeArrowKey(e)) return;
     if (e.key !== "Escape") return;
     if (isContextMenuOpen()) {
       closeContextMenu();
@@ -3978,8 +4496,18 @@ function bindAudioTools() {
   const fxPreset = $("fx-preset-select");
   if (fxPreset) {
     fxPreset.addEventListener("change", () => {
-      const p = AUDIO_FX_PRESETS[fxPreset.value];
-      if (p) setAudioEffects(p);
+      const val = fxPreset.value;
+      const p = AUDIO_FX_PRESETS[val] || customFxPresets.find((item) => item.id === val);
+      if (p) {
+        setAudioEffects({
+          enabled: p.enabled,
+          gains: p.gains,
+          bassBoost: p.bassBoost,
+          spatialWidth: p.spatialWidth,
+          reverbMix: p.reverbMix,
+          effects: p.effects,
+        });
+      }
     });
   }
   const fxEnabledBtn = $("btn-fx-enabled");
@@ -4015,7 +4543,7 @@ function bindAudioTools() {
   const fxReset = $("btn-fx-reset");
   if (fxReset) {
     fxReset.addEventListener("click", () => {
-      setAudioEffects(AUDIO_FX_PRESETS.flat);
+      resetAudioEffects();
       showToast("音效已重置为原声");
     });
   }
@@ -4607,7 +5135,9 @@ function attachImmersiveFrameHooks() {
       e.preventDefault();
       e.stopPropagation();
       closeContextMenu();
+      return;
     }
+    handleVolumeArrowKey(e);
   });
 
   doc.addEventListener("contextmenu", (e) => {
