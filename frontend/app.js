@@ -1,5 +1,5 @@
 import { createMatrixOracleVisualizer } from "./matrix-oracle.js";
-import { createPeachBlossomVisualizer } from "./peach-blossom.js";
+import { createLetterpressVisualizer } from "./letterpress.js";
 
 const $ = (id) => document.getElementById(id);
 
@@ -28,7 +28,7 @@ const UPDATE_LAST_CHECK_KEY = "yoyo_music_update_last_check";
 const UPDATE_IGNORED_VERSION_KEY = "yoyo_music_update_ignored_version";
 const CUSTOM_VIS_MODE_KEY = "yoyo_custom_visualizer_mode";
 const MATRIX_ORACLE_MODE = "matrix-oracle";
-const PEACH_BLOSSOM_MODE = "peach-blossom";
+const LETTERPRESS_MODE = "letterpress";
 const UPDATE_CHECK_COOLDOWN_MS = 12 * 60 * 60 * 1000;
 const LOOP_MODES = ["all", "one", "shuffle"];
 const EQ_FREQS = [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
@@ -4552,7 +4552,7 @@ function bindAudioTools() {
 
 const VISUALIZER_MODES = [
   { mode: MATRIX_ORACLE_MODE, label: "甲骨矩阵", sub: "Matrix" },
-  { mode: PEACH_BLOSSOM_MODE, label: "落英缤纷", sub: "Peach" },
+  { mode: LETTERPRESS_MODE, label: "活字印刷", sub: "Letterpress" },
   { mode: "tune", label: "调谐", sub: "Tune" },
   { mode: "sonnet", label: "商籁", sub: "Sonnet" },
   { mode: "tempera", label: "凝彩", sub: "Tempera" },
@@ -4796,6 +4796,7 @@ function getCustomVisualizerSnapshot() {
     trackId,
     title: t ? t.title : "YoYO Music",
     artist: t ? formatTrackArtist(t) : "",
+    coverUrl: t ? coverUrlFor(t) : FALLBACK_COVER,
     currentTime,
     offsetMs,
     paused: audio.paused || audio.ended,
@@ -4817,7 +4818,7 @@ function getCustomVisualizerSnapshot() {
 
 const CUSTOM_VISUALIZERS = {
   [MATRIX_ORACLE_MODE]: createMatrixOracleVisualizer(getCustomVisualizerSnapshot),
-  [PEACH_BLOSSOM_MODE]: createPeachBlossomVisualizer(getCustomVisualizerSnapshot),
+  [LETTERPRESS_MODE]: createLetterpressVisualizer(getCustomVisualizerSnapshot),
 };
 
 let customVisualizerMode = (() => {

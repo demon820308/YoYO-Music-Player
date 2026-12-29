@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
 use crate::navidrome::NavidromeConfig;
-use crate::sidecar::strip_verbatim_prefix;
+use crate::sidecar::{path_eq, strip_verbatim_prefix};
 
 pub const AUDIO_EXTS: &[&str] = &["mp3", "flac", "wav", "m4a", "ogg", "opus", "aac", "wma"];
 const LYRIC_EXTS: &[&str] = &["fia", "lrc", "ttml", "qrc", "yrc"];
@@ -491,7 +491,15 @@ impl LibraryStore {
 
     pub fn upsert_tracks(&mut self, incoming: Vec<TrackRecord>) {
         let mut seen: HashSet<String> = self.tracks.iter().map(|t| t.id.clone()).collect();
-        for t in incoming {
+        for mut t in incoming {
+            // Keep the deepest containing folder_root so standalone_files or parent folders never overwrite it.
+            if t.source == "local" {
+                if let Some(ref fp) = t.file_path {
+                    if let Some(best) = resolve_folder_root(fp, &self.folders) {
+                        t.folder_root = Some(best);
+                    }
+                }
+            }
             if seen.contains(&t.id) {
                 if let Some(existing) = self.tracks.iter_mut().find(|x| x.id == t.id) {
                     *existing = t;
@@ -505,13 +513,13 @@ impl LibraryStore {
 
     pub fn rescan_local(&mut self) {
         let mut new_local = Vec::new();
-        for folder in &self.folders {
-            new_local.extend(scan_folder(Path::new(folder)));
-        }
         for file in &self.standalone_files {
             if let Some(t) = scan_single_file(Path::new(file), None) {
                 new_local.push(t);
             }
+        }
+        for folder in &self.folders {
+            new_local.extend(scan_folder(Path::new(folder)));
         }
         // Keep navidrome tracks and liked online tracks intact
         let remote: Vec<TrackRecord> = self
@@ -540,6 +548,29 @@ impl LibraryStore {
             .retain(|t| !(t.source == source && snapshot_ids.contains(&t.id)));
         self.upsert_tracks(fresh);
     }
+}
+
+fn folder_depth_if_contains(folder: &str, file_path: &str) -> Option<usize> {
+    let folder_comps: Vec<_> = Path::new(folder).components().collect();
+    let file_comps: Vec<_> = Path::new(file_path).components().collect();
+    if folder_comps.is_empty() || file_comps.len() <= folder_comps.len() {
+        return None;
+    }
+    let matched = folder_comps.iter().zip(file_comps.iter()).all(|(a, b)| {
+        path_eq(
+            &a.as_os_str().to_string_lossy(),
+            &b.as_os_str().to_string_lossy(),
+        )
+    });
+    matched.then_some(folder_comps.len())
+}
+
+fn resolve_folder_root(file_path: &str, folders: &[String]) -> Option<String> {
+    folders
+        .iter()
+        .filter_map(|f| folder_depth_if_contains(f, file_path).map(|depth| (depth, f)))
+        .max_by_key(|(depth, _)| *depth)
+        .map(|(_, f)| f.clone())
 }
 
 #[cfg(test)]
@@ -670,5 +701,54 @@ mod tests {
         assert!(!ids.contains("old"));
         assert!(ids.contains("added_mid_scan"));
         assert!(ids.contains("rescanned"));
+    }
+
+    #[test]
+    fn rescan_local_keeps_deepest_folder_over_parent_and_standalone() {
+        let root = temp_dir("nested_rescan");
+        let sub_before = root.join("online");
+        let sub_after = root.join("lx");
+        let sibling = temp_dir("nested_rescan_sibling");
+        fs::create_dir_all(&sub_before).unwrap();
+        fs::create_dir_all(&sub_after).unwrap();
+
+        let root_song = root.join("a.mp3");
+        let sub_before_song = sub_before.join("b.mp3");
+        let sub_after_song = sub_after.join("c.flac");
+        let standalone_only = sibling.join("d.mp3");
+        for p in [&root_song, &sub_before_song, &sub_after_song, &standalone_only] {
+            fs::write(p, b"not-a-real-mp3").unwrap();
+        }
+
+        let clean = |p: &Path| {
+            strip_verbatim_prefix(fs::canonicalize(p).unwrap())
+                .to_string_lossy()
+                .to_string()
+        };
+        let root_s = clean(&root);
+        let sub_before_s = clean(&sub_before);
+        let sub_after_s = clean(&sub_after);
+
+        let mut store = LibraryStore::default();
+        // Deliberately place sub_before ahead of parent root, and include root_song in standalone_files.
+        store.folders = vec![sub_before_s.clone(), root_s.clone(), sub_after_s.clone()];
+        store.standalone_files = vec![clean(&root_song), clean(&standalone_only)];
+
+        store.rescan_local();
+
+        let by_title = |name: &str| {
+            store
+                .tracks
+                .iter()
+                .find(|t| t.title == name)
+                .and_then(|t| t.folder_root.clone())
+        };
+        assert_eq!(by_title("a"), Some(root_s));
+        assert_eq!(by_title("b"), Some(sub_before_s));
+        assert_eq!(by_title("c"), Some(sub_after_s));
+        assert_eq!(by_title("d"), None);
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&sibling);
     }
 }

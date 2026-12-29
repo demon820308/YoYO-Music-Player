@@ -133,9 +133,7 @@ pub async fn start_server(
         .route("/island.html", get(serve_island))
         .route("/app.js", get(serve_app_js))
         .route("/matrix-oracle.js", get(serve_matrix_oracle_js))
-        .route("/peach-blossom.js", get(serve_peach_blossom_js))
-        .route("/assets/peach-day.jpg", get(serve_peach_day_bg))
-        .route("/assets/peach-night.jpg", get(serve_peach_night_bg))
+        .route("/letterpress.js", get(serve_letterpress_js))
         .route("/app.css", get(serve_app_css))
         .route("/immersive", get(serve_immersive_root))
         .route("/immersive/", get(serve_immersive_root))
@@ -352,22 +350,8 @@ async fn serve_matrix_oracle_js(State(state): State<ServerState>) -> Response {
     serve_file_bytes(&state.frontend_dir.join("matrix-oracle.js"), "no-cache")
 }
 
-async fn serve_peach_blossom_js(State(state): State<ServerState>) -> Response {
-    serve_file_bytes(&state.frontend_dir.join("peach-blossom.js"), "no-cache")
-}
-
-async fn serve_peach_day_bg(State(state): State<ServerState>) -> Response {
-    serve_file_bytes(
-        &state.frontend_dir.join("assets").join("peach-day.jpg"),
-        "public, max-age=86400",
-    )
-}
-
-async fn serve_peach_night_bg(State(state): State<ServerState>) -> Response {
-    serve_file_bytes(
-        &state.frontend_dir.join("assets").join("peach-night.jpg"),
-        "public, max-age=86400",
-    )
+async fn serve_letterpress_js(State(state): State<ServerState>) -> Response {
+    serve_file_bytes(&state.frontend_dir.join("letterpress.js"), "no-cache")
 }
 
 async fn serve_app_css(State(state): State<ServerState>) -> Response {
