@@ -17,6 +17,11 @@ const summaryEl = $("library-summary");
 const navPanel = $("nav-panel");
 const navStatus = $("nav-status");
 const toastEl = $("toast");
+const swipeCanvasEl = $("swipe-canvas");
+
+const SWIPE_DEADZONE = 16;
+const SWIPE_TRIGGER = 80;
+const SWIPE_RATIO = 1.5;
 
 const LOOP_KEY = "yoyo_music_loop";
 const VOL_KEY = "yoyo_music_vol";
@@ -782,6 +787,7 @@ let toastTimer = 0;
 let resolveHintTimer = 0;
 let resolvePollTimer = 0;
 let resolveHintShown = false;
+let swipeToastActive = false;
 let lastMediaMetaKey = "";
 let skipTimer = 0;
 let consecutivePlayErrors = 0;
@@ -796,8 +802,10 @@ const LX_PLAT_LABELS = { all: "聚合", wy: "网易云", tx: "QQ", kg: "酷狗",
 function showToast(msg, isError = false) {
   if (!toastEl) return;
   resolveHintShown = false;
+  swipeToastActive = false;
   toastEl.textContent = msg;
   toastEl.classList.toggle("error", Boolean(isError));
+  toastEl.classList.remove("swipe-ready");
   toastEl.hidden = false;
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => {
@@ -807,8 +815,9 @@ function showToast(msg, isError = false) {
 
 function showResolveStatusToast(msg) {
   if (!toastEl || !msg) return;
+  swipeToastActive = false;
   toastEl.textContent = msg;
-  toastEl.classList.remove("error");
+  toastEl.classList.remove("error", "swipe-ready");
   toastEl.hidden = false;
   resolveHintShown = true;
   clearTimeout(toastTimer);
@@ -816,6 +825,26 @@ function showResolveStatusToast(msg) {
     toastEl.hidden = true;
     resolveHintShown = false;
   }, 15000);
+}
+
+function showSwipeToast(msg, isReady = false) {
+  if (!toastEl || !msg) return;
+  clearTimeout(toastTimer);
+  toastTimer = 0;
+  resolveHintShown = false;
+  swipeToastActive = true;
+  if (toastEl.textContent !== msg) toastEl.textContent = msg;
+  toastEl.classList.remove("error");
+  toastEl.classList.toggle("swipe-ready", Boolean(isReady));
+  toastEl.hidden = false;
+}
+
+function hideSwipeToast() {
+  if (!swipeToastActive) return;
+  swipeToastActive = false;
+  if (!toastEl) return;
+  toastEl.classList.remove("swipe-ready");
+  toastEl.hidden = true;
 }
 
 function stopResolveStatusWatch({ hideToast = false } = {}) {
@@ -1726,12 +1755,19 @@ async function selectTrack(trackId, autoPlay = true, nextQueue = null, nextSourc
   }
 }
 
+function peekStepTrack(delta) {
+  const pool = state.queue.length ? state.queue : state.tracks;
+  if (pool.length <= 1) return null;
+  const idx = pool.findIndex((t) => t.id === state.selectedTrackId);
+  const nextIdx = idx < 0 ? 0 : (idx + delta + pool.length) % pool.length;
+  return pool[nextIdx] || null;
+}
+
 function stepTrack(delta) {
   const pool = state.queue.length ? state.queue : state.tracks;
   if (!pool.length) return;
-  const idx = pool.findIndex((t) => t.id === state.selectedTrackId);
-  const nextIdx = idx < 0 ? 0 : (idx + delta + pool.length) % pool.length;
-  void selectTrack(pool[nextIdx].id, true);
+  const target = peekStepTrack(delta) || pool[0];
+  if (target) void selectTrack(target.id, true);
 }
 
 function shuffleTrack() {
@@ -5979,6 +6015,7 @@ function attachImmersiveFrameHooks() {
 
   doc.addEventListener("pointerdown", (e) => {
     swipeState = null;
+    swipeFx.cancel();
     if (e.defaultPrevented || e.button !== 0 || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) {
       return;
     }
@@ -5990,27 +6027,413 @@ function attachImmersiveFrameHooks() {
     ) {
       return;
     }
-    swipeState = { id: e.pointerId, x: e.clientX, y: e.clientY };
+    swipeState = { id: e.pointerId, x: e.clientX, y: e.clientY, engaged: false, ready: false };
+  });
+
+  doc.addEventListener("pointermove", (e) => {
+    if (!swipeState || e.pointerId !== swipeState.id) return;
+    if (state.drawerOpen || isBlockingOverlayOpen()) {
+      swipeState = null;
+      swipeFx.cancel();
+      return;
+    }
+    const dx = e.clientX - swipeState.x;
+    const dy = e.clientY - swipeState.y;
+    const absX = Math.abs(dx);
+    const absY = Math.abs(dy);
+    if (absX < SWIPE_DEADZONE || absX <= absY * SWIPE_RATIO) {
+      swipeState.ready = false;
+      swipeFx.hideLabel();
+      return;
+    }
+    const delta = dx < 0 ? -1 : 1;
+    const target = peekStepTrack(delta);
+    if (!target) {
+      swipeState.ready = false;
+      swipeFx.hideLabel();
+      return;
+    }
+    if (!swipeState.engaged) {
+      swipeState.engaged = true;
+      try {
+        win.getSelection?.()?.removeAllRanges?.();
+      } catch {}
+    }
+    const rect = frame.getBoundingClientRect();
+    const hostX = rect.left + e.clientX;
+    const hostY = rect.top + e.clientY;
+    const isReady = absX >= SWIPE_TRIGGER;
+    const progress = Math.min(1, Math.max(0, (absX - SWIPE_DEADZONE) / (SWIPE_TRIGGER - SWIPE_DEADZONE)));
+    if (isReady && !swipeState.ready) {
+      swipeFx.pulseReady(hostX, hostY);
+    }
+    swipeState.ready = isReady;
+    swipeFx.update({ delta, ready: isReady, progress, hostX, hostY, track: target });
   });
 
   doc.addEventListener("pointercancel", () => {
     swipeState = null;
+    swipeFx.cancel();
+  });
+
+  win.addEventListener("blur", () => {
+    swipeState = null;
+    swipeFx.cancel();
   });
 
   doc.addEventListener("pointerup", (e) => {
     if (!swipeState || e.pointerId !== swipeState.id) return;
     const start = swipeState;
     swipeState = null;
-    if (e.defaultPrevented || state.drawerOpen || isBlockingOverlayOpen()) return;
     const dx = e.clientX - start.x;
     const dy = e.clientY - start.y;
-    if (Math.abs(dx) < 80 || Math.abs(dx) <= Math.abs(dy) * 1.5) return;
+    const delta = dx < 0 ? -1 : 1;
+    const triggered =
+      !e.defaultPrevented &&
+      !state.drawerOpen &&
+      !isBlockingOverlayOpen() &&
+      Math.abs(dx) >= SWIPE_TRIGGER &&
+      Math.abs(dx) > Math.abs(dy) * SWIPE_RATIO &&
+      Boolean(peekStepTrack(delta));
+    const rect = frame.getBoundingClientRect();
+    swipeFx.release(rect.left + e.clientX, rect.top + e.clientY, triggered);
+    if (!triggered) return;
     try {
       win.getSelection?.()?.removeAllRanges?.();
     } catch {}
-    stepTrack(dx < 0 ? -1 : 1);
+    stepTrack(delta);
   });
 }
+
+const swipeFx = (() => {
+  const ctx = swipeCanvasEl?.getContext?.("2d") || null;
+  const TRAIL_LIFE = 460;
+  const trail = [];
+  const ripples = [];
+  const sparks = [];
+  let dragging = false;
+  let ready = false;
+  let daylight = false;
+  let rafId = 0;
+  let lastRippleTime = 0;
+  let headX = 0;
+  let headY = 0;
+  let canvasW = 0;
+  let canvasH = 0;
+  let canvasDpr = 0;
+
+  const readDaylight = () =>
+    Boolean(frame?.contentWindow?.__YOYO_FOLIA_LYRICS__?.isDaylight);
+
+  const syncCanvasSize = () => {
+    if (!swipeCanvasEl || !ctx) return;
+    const w = window.innerWidth;
+    const h = window.innerHeight;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    if (w === canvasW && h === canvasH && dpr === canvasDpr) return;
+    canvasW = w;
+    canvasH = h;
+    canvasDpr = dpr;
+    swipeCanvasEl.width = Math.max(1, Math.floor(w * dpr));
+    swipeCanvasEl.height = Math.max(1, Math.floor(h * dpr));
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  };
+
+  const spawnRipple = (x, y, opts, now = performance.now()) => {
+    ripples.push({
+      x,
+      y,
+      r0: opts.r0,
+      maxR: opts.maxR,
+      squash: opts.squash ?? (0.36 + Math.random() * 0.09),
+      alpha: opts.alpha,
+      width: opts.width,
+      born: now + (opts.delay || 0),
+      life: opts.life,
+      accent: Boolean(opts.accent),
+    });
+  };
+
+  const spawnSpark = (x, y, vx, vy, opts = {}, now = performance.now()) => {
+    if (sparks.length >= 44) return;
+    sparks.push({
+      x,
+      y,
+      vx,
+      vy,
+      r: opts.r ?? (0.8 + Math.random() * 1.1),
+      alpha: opts.alpha ?? 0.72,
+      born: now,
+      life: opts.life ?? (420 + Math.random() * 280),
+      twinkle: Boolean(opts.twinkle),
+    });
+  };
+
+  const ensureLoop = () => {
+    if (rafId || !ctx) return;
+    rafId = requestAnimationFrame(tick);
+  };
+
+  const drawTrailPass = (widthBase, widthScale, alphaScale, rgb, now) => {
+    for (let i = 1; i < trail.length; i++) {
+      const p0 = trail[i - 1];
+      const p1 = trail[i];
+      const age = 1 - Math.min(1, Math.max(0, (now - p1.t) / TRAIL_LIFE));
+      if (age <= 0) continue;
+      const t = i / (trail.length - 1);
+      const a = age * t * alphaScale;
+      if (a <= 0.005) continue;
+      const pPrev = trail[Math.max(0, i - 2)];
+      const mx0 = (pPrev.x + p0.x) * 0.5;
+      const my0 = (pPrev.y + p0.y) * 0.5;
+      const mx1 = (p0.x + p1.x) * 0.5;
+      const my1 = (p0.y + p1.y) * 0.5;
+      ctx.beginPath();
+      ctx.moveTo(mx0, my0);
+      ctx.quadraticCurveTo(p0.x, p0.y, mx1, my1);
+      ctx.strokeStyle = `rgba(${rgb}, ${a.toFixed(3)})`;
+      ctx.lineWidth = widthBase + widthScale * t;
+      ctx.stroke();
+    }
+  };
+
+  const tick = (now) => {
+    rafId = 0;
+    syncCanvasSize();
+    ctx.globalCompositeOperation = "source-over";
+    ctx.clearRect(0, 0, canvasW, canvasH);
+
+    // While holding still, emit an occasional faint elliptical ripple on the water.
+    if (dragging && now - lastRippleTime >= 1100) {
+      lastRippleTime = now;
+      spawnRipple(
+        headX + (Math.random() - 0.5) * 14,
+        headY + 14 + (Math.random() - 0.5) * 8,
+        {
+          r0: 6,
+          maxR: ready ? 44 : 32,
+          alpha: ready ? 0.34 : 0.22,
+          width: 1.1,
+          life: 1100,
+          accent: ready,
+        },
+        now
+      );
+    }
+
+    ctx.globalCompositeOperation = daylight ? "source-over" : "lighter";
+    const baseRgb = daylight ? "44, 62, 88" : "220, 236, 255";
+    const accentRgb = daylight ? "68, 114, 196" : "148, 198, 255";
+    const coreRgb = daylight ? "38, 56, 82" : "255, 255, 255";
+
+    for (let i = ripples.length - 1; i >= 0; i--) {
+      const rp = ripples[i];
+      if (now < rp.born) continue;
+      const p = Math.max(0, (now - rp.born) / rp.life);
+      if (p >= 1) {
+        ripples.splice(i, 1);
+        continue;
+      }
+      const ease = 1 - Math.pow(1 - p, 3);
+      const rx = Math.max(0.8, rp.r0 + (rp.maxR - rp.r0) * ease);
+      const ry = Math.max(0.4, rx * rp.squash);
+      const a = rp.alpha * (1 - p);
+      const rgb = rp.accent ? accentRgb : baseRgb;
+      ctx.beginPath();
+      ctx.ellipse(rp.x, rp.y, rx, ry, 0, 0, Math.PI * 2);
+      ctx.strokeStyle = `rgba(${rgb}, ${a.toFixed(3)})`;
+      ctx.lineWidth = Math.max(0.35, rp.width * (1 - p * 0.65));
+      ctx.stroke();
+    }
+
+    while (trail.length && now - trail[0].t > TRAIL_LIFE) {
+      trail.shift();
+    }
+    if (trail.length >= 2) {
+      ctx.lineCap = "round";
+      ctx.lineJoin = "round";
+      const trailRgb = ready ? accentRgb : baseRgb;
+      drawTrailPass(1.2, 7, daylight ? 0.08 : 0.14, trailRgb, now);
+      drawTrailPass(0.8, 3.2, daylight ? 0.2 : 0.34, trailRgb, now);
+      drawTrailPass(0.5, 1.6, daylight ? 0.62 : 0.85, coreRgb, now);
+    }
+
+    if (dragging) {
+      const rgb = ready ? accentRgb : baseRgb;
+      const haloR = ready ? 24 : 15;
+      const grad = ctx.createRadialGradient(headX, headY, 0, headX, headY, haloR);
+      grad.addColorStop(0, `rgba(${coreRgb}, ${ready ? 0.68 : 0.42})`);
+      grad.addColorStop(0.38, `rgba(${rgb}, ${ready ? 0.3 : 0.18})`);
+      grad.addColorStop(1, `rgba(${rgb}, 0)`);
+      ctx.beginPath();
+      ctx.arc(headX, headY, haloR, 0, Math.PI * 2);
+      ctx.fillStyle = grad;
+      ctx.fill();
+
+      ctx.beginPath();
+      ctx.arc(headX, headY, ready ? 3.2 : 2.3, 0, Math.PI * 2);
+      ctx.fillStyle = `rgba(${coreRgb}, ${ready ? 0.96 : 0.82})`;
+      ctx.fill();
+
+      if (ready) {
+        const s = 12;
+        ctx.beginPath();
+        ctx.moveTo(headX - s, headY);
+        ctx.lineTo(headX + s, headY);
+        ctx.moveTo(headX, headY - s);
+        ctx.lineTo(headX, headY + s);
+        ctx.strokeStyle = `rgba(${coreRgb}, 0.68)`;
+        ctx.lineWidth = 1;
+        ctx.stroke();
+      }
+    }
+
+    for (let i = sparks.length - 1; i >= 0; i--) {
+      const sp = sparks[i];
+      const p = Math.max(0, (now - sp.born) / sp.life);
+      if (p >= 1) {
+        sparks.splice(i, 1);
+        continue;
+      }
+      sp.x += sp.vx;
+      sp.y += sp.vy;
+      sp.vx *= 0.95;
+      sp.vy *= 0.95;
+      const flicker = sp.twinkle ? 0.55 + 0.45 * Math.sin(now * 0.02 + i * 2.1) : 1;
+      const a = sp.alpha * (1 - p) * flicker;
+      ctx.beginPath();
+      ctx.arc(sp.x, sp.y, Math.max(0.35, sp.r * (1 - p * 0.4)), 0, Math.PI * 2);
+      ctx.fillStyle = `rgba(${ready ? coreRgb : baseRgb}, ${a.toFixed(3)})`;
+      ctx.fill();
+    }
+
+    ctx.globalCompositeOperation = "source-over";
+    if (!dragging && !trail.length && !ripples.length && !sparks.length) {
+      ctx.clearRect(0, 0, canvasW, canvasH);
+      return;
+    }
+    rafId = requestAnimationFrame(tick);
+  };
+
+  const hideLabel = () => {
+    dragging = false;
+    ready = false;
+    hideSwipeToast();
+  };
+
+  return {
+    update({ delta, ready: isReady, hostX, hostY, track }) {
+      daylight = readDaylight();
+      dragging = true;
+      ready = isReady;
+      headX = hostX;
+      headY = hostY;
+
+      const action = isReady ? "松手跳转到" : "跳转到";
+      const dirLabel = delta < 0 ? "上一首" : "下一首";
+      const title = track?.title ? ` · ${track.title}` : "";
+      showSwipeToast(`${action} ${dirLabel}${title}`, isReady);
+
+      const now = performance.now();
+      const prev = trail.length ? trail[trail.length - 1] : null;
+      trail.push({ x: hostX, y: hostY, t: now, ready: isReady });
+      if (trail.length > 32) trail.shift();
+
+      if (prev) {
+        const vx = hostX - prev.x;
+        const vy = hostY - prev.y;
+        const dist = Math.hypot(vx, vy);
+        if (dist > 3 && Math.random() < 0.72) {
+          const side = Math.random() < 0.5 ? -1 : 1;
+          spawnSpark(
+            hostX + (Math.random() - 0.5) * 14,
+            hostY + side * (4 + Math.random() * 14),
+            -vx * 0.05 + (Math.random() - 0.5) * 0.45,
+            side * (0.12 + Math.random() * 0.28),
+            { r: 0.7 + Math.random() * 1.1, alpha: 0.68, life: 420 + Math.random() * 320, twinkle: true },
+            now
+          );
+        }
+      }
+
+      ensureLoop();
+    },
+
+    pulseReady(hostX, hostY) {
+      const now = performance.now();
+      lastRippleTime = now;
+      spawnRipple(
+        hostX,
+        hostY + 14,
+        {
+          r0: 8,
+          maxR: 62 + Math.random() * 18,
+          squash: 0.38 + Math.random() * 0.06,
+          alpha: 0.62,
+          width: 1.5,
+          life: 920,
+          accent: true,
+        },
+        now
+      );
+      for (let i = 0; i < 6; i++) {
+        const angle = (Math.PI * 2 * i) / 6 + Math.random() * 0.45;
+        const speed = 0.65 + Math.random() * 0.85;
+        spawnSpark(
+          hostX,
+          hostY,
+          Math.cos(angle) * speed,
+          Math.sin(angle) * speed * 0.55,
+          { r: 0.9 + Math.random() * 1.1, alpha: 0.8, life: 480 + Math.random() * 240, twinkle: true },
+          now
+        );
+      }
+      ensureLoop();
+    },
+
+    release(hostX, hostY, triggered) {
+      hideLabel();
+      if (triggered) {
+        const now = performance.now();
+        const count = 2 + (Math.random() < 0.5 ? 1 : 0);
+        for (let i = 0; i < count; i++) {
+          spawnRipple(
+            hostX + (Math.random() - 0.5) * 18,
+            hostY + 14 + (Math.random() - 0.5) * 10,
+            {
+              r0: 6 + i * 4,
+              maxR: 72 + i * 24 + Math.random() * 18,
+              squash: 0.36 + Math.random() * 0.08,
+              alpha: 0.56 - i * 0.12,
+              width: 1.45 - i * 0.2,
+              delay: i * 110,
+              life: 1050 + i * 140,
+              accent: i === 0,
+            },
+            now
+          );
+        }
+        for (let i = 0; i < 5; i++) {
+          const angle = (Math.PI * 2 * i) / 5 + Math.random() * 0.5;
+          const speed = 0.55 + Math.random() * 0.8;
+          spawnSpark(
+            hostX,
+            hostY,
+            Math.cos(angle) * speed,
+            Math.sin(angle) * speed * 0.5,
+            { r: 0.8 + Math.random() * 1.0, alpha: 0.72, twinkle: true },
+            now
+          );
+        }
+        ensureLoop();
+      }
+    },
+
+    hideLabel,
+
+    cancel: hideLabel,
+  };
+})();
 
 function bindContextMenu() {
   document.addEventListener("contextmenu", (e) => {
@@ -6025,6 +6448,8 @@ function bindContextMenu() {
   });
 
   window.addEventListener("blur", closeContextMenu);
+  window.addEventListener("blur", swipeFx.cancel);
+  window.addEventListener("pointerup", swipeFx.cancel);
   window.addEventListener("resize", closeContextMenu);
   trackListEl?.addEventListener("scroll", closeContextMenu, { passive: true });
   frame.addEventListener("load", attachImmersiveFrameHooks);
