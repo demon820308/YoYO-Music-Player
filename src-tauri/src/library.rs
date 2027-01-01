@@ -15,6 +15,18 @@ const LYRIC_EXTS: &[&str] = &["fia", "lrc", "ttml", "qrc", "yrc"];
 const COVER_EXTS: &[&str] = &["jpg", "jpeg", "png", "webp"];
 const FOLDER_COVER_STEMS: &[&str] = &["cover", "folder", "front", "album"];
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AudioInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bitrate: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_rate: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bit_depth: Option<u8>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TrackRecord {
     pub id: String,
@@ -35,10 +47,16 @@ pub struct TrackRecord {
     pub cover_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub meta: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio: Option<AudioInfo>,
     pub has_lyrics: bool,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LibraryStore {
     #[serde(default)]
     pub folders: Vec<String>,
@@ -52,6 +70,22 @@ pub struct LibraryStore {
     pub navidrome: Option<NavidromeConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storage_dir: Option<String>,
+    #[serde(default = "default_true")]
+    pub public_mirror_enabled: bool,
+}
+
+impl Default for LibraryStore {
+    fn default() -> Self {
+        Self {
+            folders: Vec::new(),
+            standalone_files: Vec::new(),
+            tracks: Vec::new(),
+            liked_ids: HashSet::new(),
+            navidrome: None,
+            storage_dir: None,
+            public_mirror_enabled: true,
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -76,6 +110,7 @@ pub struct LibraryStateView {
     pub navidrome: Option<NavidromePublicConfig>,
     pub storage_dir: Option<String>,
     pub default_storage_dir: String,
+    pub public_mirror_enabled: bool,
 }
 
 pub fn default_storage_dir() -> PathBuf {
@@ -227,6 +262,52 @@ pub fn has_sidecar_lyrics(audio_path: &Path) -> bool {
         .any(|ext| find_sidecar_lyric(audio_path, ext).is_some())
 }
 
+fn audio_info_from_props(
+    path: &Path,
+    props: &lofty::properties::FileProperties,
+    duration: f64,
+) -> AudioInfo {
+    let format = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    let mut bitrate = props
+        .audio_bitrate()
+        .filter(|&b| b > 0)
+        .or_else(|| props.overall_bitrate().filter(|&b| b > 0));
+    if bitrate.is_none() && duration > 0.0 {
+        if let Ok(meta) = fs::metadata(path) {
+            let est = ((meta.len() as f64) * 8.0 / duration / 1000.0).round();
+            if est > 0.0 && est.is_finite() {
+                bitrate = Some(est as u32);
+            }
+        }
+    }
+    AudioInfo {
+        format,
+        bitrate,
+        sample_rate: props.sample_rate().filter(|&s| s > 0),
+        bit_depth: props.bit_depth().filter(|&b| b > 0),
+    }
+}
+
+pub fn probe_audio_info(path: &Path, fallback_duration: f64) -> AudioInfo {
+    if let Ok(tagged) = Probe::open(path).and_then(|p| p.read()) {
+        let props = tagged.properties();
+        let dur = props.duration().as_secs_f64();
+        return audio_info_from_props(path, props, if dur > 0.0 { dur } else { fallback_duration });
+    }
+    AudioInfo {
+        format: path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase()),
+        bitrate: None,
+        sample_rate: None,
+        bit_depth: None,
+    }
+}
+
 pub fn scan_single_file(path: &Path, folder_root: Option<&str>) -> Option<TrackRecord> {
     if !path.is_file() || !is_audio_file(path) {
         return None;
@@ -242,9 +323,12 @@ pub fn scan_single_file(path: &Path, folder_root: Option<&str>) -> Option<TrackR
     let mut album = String::new();
     let mut duration = 0.0;
     let mut has_embedded_lyrics = false;
+    let mut audio = None;
 
     if let Ok(tagged) = Probe::open(&canonical).and_then(|p| p.read()) {
-        duration = tagged.properties().duration().as_secs_f64();
+        let props = tagged.properties();
+        duration = props.duration().as_secs_f64();
+        audio = Some(audio_info_from_props(&canonical, props, duration));
         if let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) {
             if let Some(t) = tag.title() {
                 let s = t.trim();
@@ -267,6 +351,18 @@ pub fn scan_single_file(path: &Path, folder_root: Option<&str>) -> Option<TrackR
         }
     }
 
+    if audio.is_none() {
+        audio = Some(AudioInfo {
+            format: canonical
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_ascii_lowercase()),
+            bitrate: None,
+            sample_rate: None,
+            bit_depth: None,
+        });
+    }
+
     let has_lyrics = has_sidecar_lyrics(&canonical) || has_embedded_lyrics;
     Some(TrackRecord {
         id: make_track_id("local", &clean_path.to_lowercase()),
@@ -281,6 +377,7 @@ pub fn scan_single_file(path: &Path, folder_root: Option<&str>) -> Option<TrackR
         cover_art_id: None,
         cover_url: None,
         meta: None,
+        audio,
         has_lyrics,
     })
 }
@@ -486,6 +583,7 @@ impl LibraryStore {
             navidrome,
             storage_dir: self.storage_dir.clone(),
             default_storage_dir: default_storage_dir().to_string_lossy().to_string(),
+            public_mirror_enabled: self.public_mirror_enabled,
         }
     }
 
@@ -649,6 +747,17 @@ mod tests {
         assert_eq!(parsed.id, "local_abc");
         assert!(parsed.cover_url.is_none());
         assert!(parsed.meta.is_none());
+        assert!(parsed.audio.is_none());
+    }
+
+    #[test]
+    fn library_store_public_mirror_defaults_true_and_stays_compatible() {
+        assert!(LibraryStore::default().public_mirror_enabled);
+        let legacy: LibraryStore = serde_json::from_str(r#"{"folders":[],"tracks":[]}"#).unwrap();
+        assert!(legacy.public_mirror_enabled);
+        let disabled: LibraryStore =
+            serde_json::from_str(r#"{"public_mirror_enabled":false}"#).unwrap();
+        assert!(!disabled.public_mirror_enabled);
     }
 
     #[test]
@@ -667,6 +776,7 @@ mod tests {
             cover_art_id: None,
             cover_url: None,
             meta: None,
+            audio: None,
             has_lyrics: false,
         });
         store.liked_ids.insert("qq_1".to_string());
@@ -690,6 +800,7 @@ mod tests {
             cover_art_id: None,
             cover_url: None,
             meta: None,
+            audio: None,
             has_lyrics: false,
         };
         store.tracks.push(make("old"));

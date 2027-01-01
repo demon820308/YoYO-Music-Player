@@ -106,6 +106,7 @@ fn song_value_to_track(s: &Value) -> Option<TrackRecord> {
         cover_art_id,
         cover_url: None,
         meta: None,
+        audio: None,
         has_lyrics: false,
     })
 }

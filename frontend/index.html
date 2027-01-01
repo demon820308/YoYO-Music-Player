@@ -42,7 +42,13 @@
         <span class="brand-dot"></span>
         <span>YoYO Music</span>
       </div>
-      <button id="btn-close-drawer" class="icon-btn" type="button" title="返回沉浸界面">✕</button>
+      <div class="drawer-header-actions">
+        <button id="btn-open-dl-queue" class="pill-btn dl-queue-trigger" type="button" title="查看下载队列" aria-expanded="false" aria-controls="download-queue-panel">
+          <span>下载</span>
+          <span id="dl-queue-badge" class="dl-queue-badge" hidden>0</span>
+        </button>
+        <button id="btn-close-drawer" class="icon-btn" type="button" title="返回沉浸界面">✕</button>
+      </div>
     </header>
 
     <div class="drawer-tabs" role="tablist">
@@ -55,11 +61,12 @@
 
     <section id="online-panel" class="online-panel" hidden>
       <div class="provider-row">
+        <button class="pill-btn provider-btn" data-provider="aggregate" type="button">聚合</button>
         <button class="pill-btn provider-btn active" data-provider="kugou" type="button">酷狗</button>
         <button class="pill-btn provider-btn" data-provider="qq" type="button">QQ</button>
         <button class="pill-btn provider-btn" data-provider="bodian" type="button">波点</button>
         <button class="pill-btn provider-btn" data-provider="netease" type="button">网易云</button>
-        <button class="pill-btn provider-btn" data-provider="lxmusic" type="button">洛雪音源</button>
+        <button class="pill-btn provider-btn" data-provider="lxmusic" type="button">洛雪</button>
       </div>
       <div class="online-search-row">
         <input id="online-search-input" class="field-input" type="search" placeholder="搜索在线歌曲、歌手…" />
@@ -111,6 +118,52 @@
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6"/></svg>
             </button>
           </div>
+        </div>
+      </div>
+      <div id="aggregate-panel" class="lx-panel aggregate-panel" hidden>
+        <div class="lx-summary-bar">
+          <div class="lx-summary-text">
+            <span class="lx-status-dot agg-dot"></span>
+            <span id="agg-summary-label">聚合搜索 · 已选 10 源</span>
+          </div>
+          <div class="agg-bar-actions">
+            <button id="btn-agg-stop" class="lx-toggle-btn danger-text" type="button" hidden>停止</button>
+            <button id="btn-agg-config-toggle" class="lx-toggle-btn" type="button" aria-expanded="false">音源 ▾</button>
+          </div>
+        </div>
+        <div id="agg-status-row" class="agg-status-row" hidden></div>
+        <div id="agg-config-drawer" class="lx-config-drawer" hidden>
+          <div class="agg-source-group">
+            <span class="lx-cfg-label">平台</span>
+            <div id="agg-native-sources" class="agg-source-grid"></div>
+          </div>
+          <div class="agg-source-group">
+            <span class="lx-cfg-label">公开</span>
+            <div id="agg-public-sources" class="agg-source-grid"></div>
+          </div>
+          <div class="agg-source-hint">Internet Archive 默认关闭，勾选后才会参与聚合搜索；单源独立 12s 超时。</div>
+        </div>
+      </div>
+      <div class="online-meta-row">
+        <label class="mirror-toggle" for="public-mirror-toggle" title="平台账号与洛雪脚本均未命中时，自动回落到免登录公开镜像（网易云 GD 无损 / 官方公开 320K / 酷我公开接口）">
+          <input id="public-mirror-toggle" type="checkbox" checked />
+          <span>公开无损镜像兜底</span>
+        </label>
+        <button id="btn-online-batch-download" class="pill-btn compact-pill" type="button" title="将当前在线列表批量加入下载队列" disabled>批量下载</button>
+      </div>
+      <div class="playlist-import-row">
+        <input id="playlist-import-input" class="field-input" type="url" placeholder="粘贴网易云 / QQ / 酷我歌单链接（免登录导入）" />
+        <button id="btn-playlist-import" class="pill-btn" type="button">导入歌单</button>
+      </div>
+      <div id="imported-playlist-bar" class="imported-playlist-bar" hidden>
+        <div class="imported-playlist-info">
+          <span id="imported-playlist-title" class="imported-playlist-title"></span>
+          <span id="imported-playlist-meta" class="imported-playlist-meta"></span>
+        </div>
+        <div class="imported-playlist-actions">
+          <button id="btn-imported-play-all" class="pill-btn primary compact-pill" type="button">▶ 播放</button>
+          <button id="btn-imported-download-all" class="pill-btn compact-pill" type="button">下载整单</button>
+          <button id="btn-imported-close" class="icon-btn mini-icon-btn" type="button" title="退出导入歌单">✕</button>
         </div>
       </div>
       <div id="online-playlists" class="folder-chips" style="padding: 0;"></div>
@@ -171,6 +224,17 @@
     </section>
 
     <div id="track-list" class="track-list"></div>
+
+    <section id="download-queue-panel" class="dl-queue-panel" aria-label="下载队列" hidden>
+      <div class="dl-queue-header">
+        <div class="dl-queue-title-wrap">
+          <span class="dl-queue-title">下载队列</span>
+          <span id="dl-queue-summary" class="dl-queue-summary">进行中 0 · 最近 0</span>
+        </div>
+        <button id="btn-close-dl-queue" class="icon-btn mini-icon-btn" type="button" title="关闭下载队列">✕</button>
+      </div>
+      <div id="dl-queue-body" class="dl-queue-body"></div>
+    </section>
 
     <div class="audio-tools-bar">
       <div class="audio-tool-item">

@@ -1,8 +1,10 @@
 mod ai_theme;
 mod align;
+mod downloads;
 mod library;
 mod lyric_proxy;
 mod navidrome;
+mod public_sources;
 mod server;
 mod sidecar;
 mod updater;
@@ -17,7 +19,8 @@ use tauri_plugin_dialog::DialogExt;
 
 use crate::align::AlignManager;
 use crate::library::{
-    app_data_dir, is_audio_file, save_store, scan_folder, scan_single_file, LibraryStore,
+    app_data_dir, is_audio_file, probe_audio_info, save_store, scan_folder, scan_single_file,
+    LibraryStore,
 };
 use crate::sidecar::{path_eq, strip_verbatim_prefix, SidecarHandle};
 
@@ -744,6 +747,53 @@ pub fn run() {
                     .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
                 win.navigate(url)?;
             }
+
+            let app_bg = app.handle().clone();
+            let store_bg = store.clone();
+            std::thread::spawn(move || {
+                let missing: Vec<(String, String, f64)> = store_bg
+                    .lock()
+                    .map(|s| {
+                        s.tracks
+                            .iter()
+                            .filter(|t| t.source == "local" && t.audio.is_none())
+                            .filter_map(|t| {
+                                t.file_path
+                                    .as_ref()
+                                    .map(|fp| (t.id.clone(), fp.clone(), t.duration))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if missing.is_empty() {
+                    return;
+                }
+                let mut probed = Vec::with_capacity(missing.len());
+                for (id, fp, dur) in missing {
+                    let p = std::path::Path::new(&fp);
+                    if p.is_file() {
+                        probed.push((id, probe_audio_info(p, dur)));
+                    }
+                }
+                if probed.is_empty() {
+                    return;
+                }
+                let mut changed = false;
+                if let Ok(mut s) = store_bg.lock() {
+                    for (id, info) in probed {
+                        if let Some(t) = s.tracks.iter_mut().find(|x| x.id == id && x.audio.is_none()) {
+                            t.audio = Some(info);
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        let _ = save_store(&s);
+                    }
+                }
+                if changed {
+                    let _ = app_bg.emit("library-updated", ());
+                }
+            });
             Ok(())
         })
         .on_window_event(|window, event| match event {

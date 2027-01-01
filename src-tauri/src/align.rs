@@ -1098,6 +1098,7 @@ mod tests {
             cover_art_id: None,
             cover_url: None,
             meta: None,
+            audio: None,
             has_lyrics: false,
         };
         let err = mgr
