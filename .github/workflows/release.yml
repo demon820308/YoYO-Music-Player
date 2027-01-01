@@ -131,24 +131,12 @@ jobs:
           tagName: v__VERSION__
           releaseName: YoYO Music v__VERSION__
           releaseBody: |
-            ## v0.2.9 更新说明
+            ## v0.2.10 更新说明
 
-            ### 聚合搜索与公开音源扩展
-            - **全新「聚合」搜索模式**：支持跨多个音源并发聚合搜索、实时状态展示与随时停止，可在配置抽屉中灵活勾选需要启用的原生音源与公开音源。
-            - **新增多平台公开免登录音源**：接入 5sing、Audius、ccMixter、Wikimedia Commons、Jamendo、Free Music Archive、Internet Archive 等公开音源，支持检索、播放解析与公开歌单链接导入。
-            - **公开镜像回退开关**：提供 `public_mirror_enabled` 独立开关与缓存/退避机制，在需要时平滑回退获取音频资源。
-
-            ### 后台下载队列与音频规格
-            - **新增下载队列与任务管理面板**：侧栏新增「下载」队列入口与角标提醒，支持批量入队、SSE 实时进度推送、取消与失败重试。
-            - **强化下载管线与完整性校验**：自动进行音频格式魔数嗅探、最小体积校验与试听片段检测；下载完成后自动写入内嵌标签、升级并嵌入高清封面、同步保存歌词文件。
-            - **音频规格信息读取**：新增 `AudioInfo`（格式、码率、采样率、位深）元数据读取与 `/api/library/tracks/:id/audio-info` 接口。
-
-            ### 界面与视觉更新
-            - **应用图标焕新**：更新应用主图标与各平台打包图标（`assets/immersive/icon.svg`、`src-tauri/icons/*`）。
-            - **抽屉与面板样式升级**：优化聚合搜索配置、下载队列面板与整体视觉层次。
-
-            ### 其他
-            - 仓库已包含 `lyric-visualizer-studio` 歌词样式创作 Skill（`.agents/skills/lyric-visualizer-studio/`）。
+            ### 沉浸式滑动切歌体验升级
+            - **新增实时滑动视觉反馈画布（`swipe-canvas`）**：在沉浸式界面左右滑动切歌时，叠加拖尾光带、涟漪波纹与星火粒子反馈，自动适配日光/暗色模式与高分屏 DPR。
+            - **新增目标曲目实时预览与就绪态提示**：拖动超过死区时实时显示即将切换的目标歌曲，达到触发阈值时高亮就绪态（`swipe-ready`）并触发脉冲反馈；抽屉/弹窗打开、窗口失焦或手势取消时自动清理状态与特效。
+            - **优化滑动切歌逻辑**：抽取 `peekStepTrack` 统一预览与切歌目标计算，避免在单曲列表或无候选曲目时误触发。
           releaseDraft: false
           prerelease: false
 

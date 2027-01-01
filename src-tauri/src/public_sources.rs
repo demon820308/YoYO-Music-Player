@@ -24,7 +24,7 @@ const GD_MIRROR_ENDPOINT: &str = "https://music-api.gdstudio.xyz/api.php";
 const NETEASE_PUBLIC_URL_API: &str = "https://music.163.com/api/song/enhance/player/url";
 const NETEASE_OUTER_URL_PREFIX: &str = "https://music.163.com/song/media/outer/url?id=";
 const KUWO_MOBI_ENDPOINT: &str = "https://mobi.kuwo.cn/mobi.s";
-const WIKIMEDIA_UA: &str = "YoYoMusic/0.2.9 (https://github.com/yoyo-music)";
+const WIKIMEDIA_UA: &str = "YoYoMusic/0.2.10 (https://github.com/yoyo-music)";
 
 pub const GD_MIRROR_CACHE_TTL: Duration = Duration::from_secs(360);
 const GD_BACKOFF_BASE_SECS: u64 = 15;
